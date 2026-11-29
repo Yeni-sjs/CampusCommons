@@ -47,7 +47,7 @@ namespace CampusCommons.Webcam
             if(Time.unscaledTime>=scanAt){scanAt=Time.unscaledTime+1;Scan();}
             Seat seated=null;
             if(player && player.isActiveAndEnabled && player.currentSpace==Portal.Space.Library)
-                foreach(var seat in seats)if(seat && seat.occupant==player){seated=seat;break;}
+                foreach(var seat in seats)if(seat && seat.occupant==player && seat.GetComponentInParent<StudySeatGroup>()){seated=seat;break;}
             if(seated!=activeSeat)
             {
                 // Account revocation disables Player before this scan. Release its old seat too.

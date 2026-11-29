@@ -1,0 +1,44 @@
+{
+  "id": "cc-68",
+  "title": "로비 보드게임 공간과 탈출룸 추적 개선 통합",
+  "owner": "ghwls9896",
+  "branch": "codex/cc-68-lobby-style",
+  "issue": "https://github.com/ghwls9896/CampusCommons/issues/68",
+  "scope": [
+    "Assets/StudyImmersive/Scenes/GrandLibrary_Living.unity",
+    "Assets/UserModels_CafeUpdate/",
+    "Assets/UserModels_CafeUpdate.meta",
+    "Assets/LibraryCharacter/Scripts/Monster.cs",
+    "Assets/StudyImmersive/Scripts/EscapeGame.cs",
+    "Assets/StudyImmersive/Scripts/EscapeSystems/EscapeWorld.cs",
+    "Assets/StudyImmersive/Scripts/EscapeSystems/EscapeCorridorCleaner.cs",
+    "Assets/StudyImmersive/Scripts/EscapeSystems/EscapeLighting.cs",
+    "Assets/StudyImmersive/Resources/KIT/EscapeNoticeLit.shader",
+    "Assets/StudyImmersive/Resources/KIT/EscapeNoticeLit.shader.meta",
+    "Assets/StudyImmersive/Resources/KIT/EscapeWorldTextLit.shader",
+    "Assets/StudyImmersive/Resources/KIT/EscapeWorldTextLit.shader.meta",
+    "Assets/StudyImmersive/Resources/SchoolSurfaceFix/",
+    "Assets/StudyImmersive/Resources/SchoolSurfaceFix.meta",
+    "Assets/StudyImmersive/Scripts/EscapeSystems/Editor/CodexNpcSpeedAndProfessorSoundVerification.cs",
+    "Assets/StudyImmersive/Scripts/EscapeSystems/Editor/CodexMonsterCaptureVerification.cs",
+    "Assets/StudyImmersive/Scripts/EscapeSystems/Editor/EscapeAlternatePursuitVerification.cs",
+    "Assets/StudyImmersive/Scripts/EscapeSystems/Editor/EscapeAlternatePursuitVerification.cs.meta",
+    "Assets/Webcam/Runtime/LobbyStudyWebcam.cs",
+    "Assets/StudyImmersive/Scripts/StudySeatGroup.cs",
+    "Assets/StudyImmersive/Scripts/StudySeatGroup.cs.meta",
+    "Assets/StudyImmersive/Scripts/EscapeSystems/Editor/BoardgameSeatVerification.cs",
+    "Assets/StudyImmersive/Scripts/EscapeSystems/Editor/BoardgameSeatVerification.cs.meta"
+  ],
+  "shared_files": [
+    "Assets/StudyImmersive/Scenes/GrandLibrary_Living.unity",
+    "Assets/UserModels_CafeUpdate/ReadingLamp/Library reading lamp.prefab"
+  ],
+  "depends_on": [],
+  "validation": [
+    "Unity 6000.4.5f1: 잠긴 원래 문을 유지하고 우회로만 열었을 때 교수·몬스터 추적 재개 및 양쪽 잠금 유지 확인",
+    "Unity 6000.4.5f1: 쉬움 NPC 속도 및 몬스터 실제 포획 검증",
+    "Unity 6000.4.5f1: 로비 좌석·계단·조명·안내문 및 탈출룸 조명 복구 확인",
+    "팀 검사 및 CI",
+    "Unity 6000.4.5f1: 보드게임 의자 착석 중 웹캠 미작동, 기존 공부 의자 사용과 퇴장 확인"
+  ]
+}

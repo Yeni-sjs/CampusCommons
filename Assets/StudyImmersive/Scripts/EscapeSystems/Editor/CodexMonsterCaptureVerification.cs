@@ -12,7 +12,7 @@ public static class CodexMonsterCaptureVerification {
  public static void Run(){EditorSceneManager.OpenScene("Assets/StudyImmersive/Scenes/GrandLibrary_Living.unity");SessionState.SetBool(Key,true);EditorApplication.EnterPlaymode();}
  [InitializeOnLoadMethod]static void Resume(){EditorApplication.delayCall+=()=>{if(SessionState.GetBool(Key,false))EditorApplication.update+=Tick;};}
  static void Tick(){if(!EditorApplication.isPlaying||Time.timeSinceLevelLoad<2)return;SessionState.SetBool(Key,false);EditorApplication.update-=Tick;try{
- var g=UnityEngine.Object.FindAnyObjectByType<EscapeGame>();var p=UnityEngine.Object.FindAnyObjectByType<Player>();Check(g.BeginSelection(p)&&g.ChooseMode(EscapeGame.Mode.Easy),"start failed");var m=UnityEngine.Object.FindAnyObjectByType<Monster>();m.SpeedUp();Check(Mathf.Abs(m.CurrentMoveSpeed-3.157f)<.01f,"monster speed was not restored");typeof(Monster).GetField("wakeRemaining",F).SetValue(m,0f);m.enabled=false;
+ var g=UnityEngine.Object.FindAnyObjectByType<EscapeGame>();var p=UnityEngine.Object.FindAnyObjectByType<Player>();Check(g.BeginSelection(p)&&g.ChooseMode(EscapeGame.Mode.Easy),"start failed");var m=UnityEngine.Object.FindAnyObjectByType<Monster>();m.SpeedUp();Check(Mathf.Abs(m.CurrentMoveSpeed-2.5256f)<.01f,"unexpected easy-mode monster speed "+m.CurrentMoveSpeed);typeof(Monster).GetField("wakeRemaining",F).SetValue(m,0f);m.enabled=false;
  var test=typeof(Monster).GetMethod("CanCaptureBetween",F);Func<Vector3,Vector3,Vector3,Vector3,bool> hit=(a,b,c,d)=>(bool)test.Invoke(m,new object[]{a,b,c,d});
  var a=new Vector3(1000,0,1000);var f=Vector3.forward;var right=Vector3.right;
  Check(hit(a,a+f,a+f*.95f,a+f*1.95f),"same direction catch missed");
