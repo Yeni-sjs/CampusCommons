@@ -14,6 +14,8 @@ namespace CampusCommons.TeamProgression
         public enum AuraPalette { Blue, Purple, Green }
         public enum CapePalette { Blue, Red, White }
 
+        internal const string RootName = "CC Level Cosmetics";
+        internal Transform CapeAnchor => capePivot;
         public static LevelCosmeticVisuals Instance { get; private set; }
 
         [Header("Cosmetic colors")]
@@ -76,6 +78,12 @@ namespace CampusCommons.TeamProgression
 
         void Awake()
         {
+            if (GetComponent<RemoteBackRewards>())
+            {
+                enabled = false; // A remote is driven only by its owner's snapshot.
+                return;
+            }
+
             if (Instance != null && Instance != this)
             {
                 Destroy(gameObject);
@@ -136,7 +144,9 @@ namespace CampusCommons.TeamProgression
             ShowLevel(level);
         }
 
-        void LateUpdate()
+        void LateUpdate() => AnimateEffects();
+
+        internal void AnimateEffects()
         {
             if (auraRoot != null &&
                 auraRoot.activeSelf &&
@@ -173,16 +183,25 @@ namespace CampusCommons.TeamProgression
                     specialMotes, Time.time, 0.85f, 1.5f);
         }
 
+        internal void ShowRemote(bool cape, bool finalWings)
+        {
+            if (!visualRoot && !cape && !finalWings) return;
+            if (!visualRoot) BuildRoot(transform);
+            if (cape && !capeRoot) BuildCape();
+            if (finalWings && !specialRoot) BuildSpecial();
+            if (capeRoot) capeRoot.SetActive(cape);
+            if (specialRoot) specialRoot.SetActive(finalWings);
+        }
+
+        void BuildRoot(Transform model)
+        {
+            visualRoot = Child(model, RootName);
+            lineMaterial = MakeMaterial("CC cosmetic glow lines", Color.white);
+        }
+
         void BuildVisuals(Transform model)
         {
-            visualRoot = Child(model, "CC Level Cosmetics");
-
-            lineMaterial = MakeMaterial(
-                "CC cosmetic glow lines", Color.white);
-
-            capeMaterial = MakeMaterial(
-                "CC cosmetic cape", CapeColor(), true);
-
+            BuildRoot(model);
             BuildAura();
             BuildCape();
             BuildSpecial();
@@ -253,6 +272,7 @@ namespace CampusCommons.TeamProgression
 
         void BuildCape()
         {
+            capeMaterial = MakeMaterial("CC cosmetic cape", CapeColor(), true);
             capeRoot = Child(
                 visualRoot.transform, "Lv10 - Royal cape");
 

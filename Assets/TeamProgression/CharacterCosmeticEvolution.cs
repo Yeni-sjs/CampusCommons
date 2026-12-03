@@ -18,6 +18,7 @@ namespace CampusCommons.TeamProgression
     [DefaultExecutionOrder(20000)]
     public sealed class CharacterCosmeticEvolution : MonoBehaviour
     {
+        internal const string RootName = "CC Cosmetic Evolution";
         static CharacterCosmeticEvolution instance;
 
         [Header("Appearance tuning")]
@@ -81,6 +82,12 @@ namespace CampusCommons.TeamProgression
 
         void Awake()
         {
+            if (GetComponent<RemoteBackRewards>())
+            {
+                enabled = false;
+                return;
+            }
+
             if (instance != null && instance != this)
             {
                 Destroy(gameObject);
@@ -180,16 +187,35 @@ namespace CampusCommons.TeamProgression
             }
             if (orbit != null)
                 orbit.transform.localRotation = Quaternion.Euler(0f, t * 24f, 0f);
-            if (finalCrown != null)
-                finalCrown.transform.localRotation = Quaternion.Euler(0f, -t * 16f, 0f);
+            AnimateCrown(t);
 
             AnimateSparks(cyanSparks, t, 0.54f, 1.75f, 0.28f);
             AnimateSparks(goldSparks, t * 0.72f, 0.65f, 1.9f, 0.63f);
         }
 
-        void BuildAll()
+        internal void AnimateCrown(float time)
         {
-            root = Child(model, "CC Cosmetic Evolution");
+            if (finalCrown && finalCrown.activeSelf)
+                finalCrown.transform.localRotation = Quaternion.Euler(0f, -time * 16f, 0f);
+        }
+
+        internal void ShowRemote(bool emblem, bool smallWings, bool finalWings)
+        {
+            if (!root && !emblem && !smallWings && !finalWings) return;
+            model = transform;
+            if (!root) BuildRoot();
+            if (!lineMaterial) return;
+            if (smallWings && !wingPreview) BuildWingPreview();
+            if (finalWings && !finalCrown) BuildFinalCrown();
+            if (emblem && !capeEmblemGlow) TryBindCapeEmblem();
+            Toggle(wingPreview, smallWings);
+            Toggle(finalCrown, finalWings);
+            Toggle(capeEmblemGlow, emblem);
+        }
+
+        void BuildRoot()
+        {
+            root = Child(model, RootName);
             root.transform.localScale = Vector3.one * effectScale;
             Shader shader = Shader.Find("Sprites/Default");
             if (shader == null) shader = Shader.Find("Unlit/Color");
@@ -201,7 +227,12 @@ namespace CampusCommons.TeamProgression
             }
             lineMaterial = new Material(shader) { name = "CC evolution shared line material" };
             lineMaterial.color = Color.white;
+        }
 
+        void BuildAll()
+        {
+            BuildRoot();
+            if (!lineMaterial) return;
             crystalMesh = BuildCrystalMesh();
             cyanCrystalMaterial = MakeCrystalMaterial("CC cyan gemstone", Cyan);
             goldCrystalMaterial = MakeCrystalMaterial("CC gold gemstone", Gold);

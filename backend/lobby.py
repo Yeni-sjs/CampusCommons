@@ -107,7 +107,26 @@ class Appearance(BaseModel):
     colors: list[AppearanceIndex] = Field(min_length=5, max_length=5)
 
 
-LOBBY_INPUT = TypeAdapter(Annotated[Move | Appearance, Field(discriminator='type')])
+# Inventory v1 uses bit (reward level - 5) for each of the eleven level rewards.
+CAPE, CAPE_EMBLEM, SMALL_WINGS, FINAL_WINGS = (1 << (level - 5) for level in (10, 11, 14, 15))
+
+
+class BackRewards(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+    type: Literal['back_rewards']
+    mask: int = Field(ge=0, lt=1 << 11)
+
+    def for_level(self, level: int) -> int:
+        unlocked = (1 << max(0, min(level, 15) - 4)) - 1
+        equipped = self.mask & unlocked & (CAPE | CAPE_EMBLEM | SMALL_WINGS | FINAL_WINGS)
+        if not equipped & CAPE:
+            equipped &= ~CAPE_EMBLEM
+        if equipped & FINAL_WINGS:
+            equipped &= ~SMALL_WINGS
+        return equipped
+
+
+LOBBY_INPUT = TypeAdapter(Annotated[Move | Appearance | BackRewards, Field(discriminator='type')])
 
 
 @dataclass(eq=False)
@@ -117,12 +136,15 @@ class Member:
     peer_id: str = field(default_factory=lambda: uuid4().hex)
     pose: Move | None = None
     appearance: Appearance | None = None
+    back_rewards: int = 0
 
     def public_state(self) -> dict:
         state = {'id': self.peer_id, 'nickname': self.account.nickname, 'level': self.account.level, 'slot': self.slot,
                  'pose': self.pose.model_dump(exclude={'type'}) if self.pose else None}
         if self.appearance:
             state['appearance'] = self.appearance.model_dump(exclude={'type'})
+        if self.back_rewards:
+            state['back_rewards'] = self.back_rewards
         return state
 
 
@@ -166,6 +188,12 @@ class Lobby:
             member.appearance = appearance
             self.revision += 1
 
+    def change_back_rewards(self, member: Member, choice: BackRewards):
+        equipped = choice.for_level(member.account.level)
+        if equipped != member.back_rewards:
+            member.back_rewards = equipped
+            self.revision += 1
+
     def roster(self):
         return [peer.public_state() for peer in sorted(self.members.values(), key=lambda p: p.slot)]
 
@@ -195,8 +223,10 @@ async def receive_moves(socket: WebSocket, room: Lobby, member: Member):
             raise LobbyClose(1008, 'invalid_move') from exc
         if isinstance(payload, Move):
             room.move(member, payload)
-        else:
+        elif isinstance(payload, Appearance):
             room.change_appearance(member, payload)
+        else:
+            room.change_back_rewards(member, payload)
 
 
 async def publish_roster(socket: WebSocket, room: Lobby, member: Member):
@@ -206,7 +236,7 @@ async def publish_roster(socket: WebSocket, room: Lobby, member: Member):
         if room.revision != last_revision:
             frame = {'type': 'snapshot', 'revision': room.revision, 'players': room.roster()}
             if last_revision is None:
-                frame.update(type='welcome', self_id=member.peer_id, appearance_version=1)
+                frame.update(type='welcome', self_id=member.peer_id, appearance_version=1, back_rewards_version=1)
             last_revision = room.revision
             try:
                 async with asyncio.timeout(3):

@@ -3,6 +3,7 @@ using System.IO;
 using System.Threading.Tasks;
 using CampusCommons.Account;
 using CampusCommons.GrandLibrary;
+using CampusCommons.TeamProgression;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -89,7 +90,9 @@ namespace CampusCommons.Multiplayer
             if (selfId != null && Time.unscaledTime >= nextSample)
             {
                 nextSample = Time.unscaledTime + .101f;
-                connection.Publish(avatars.Sample(), connection.SupportsAppearance ? avatars.SampleAppearance() : null);
+                var inventory = CosmeticEquipmentState.Instance;
+                int rewards = connection.SupportsBackRewards && inventory ? inventory.SharedBackRewards : 0;
+                connection.Publish(avatars.Sample(), connection.SupportsAppearance ? avatars.SampleAppearance() : null, rewards);
             }
             avatars.Tick();
         }

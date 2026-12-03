@@ -3,11 +3,19 @@ using UnityEngine;
 
 namespace CampusCommons.TeamProgression
 {
+    [System.Flags]
+    internal enum BackReward
+    {
+        Cape = 1 << (10 - CosmeticEquipmentState.FirstRewardLevel),
+        Emblem = 1 << (11 - CosmeticEquipmentState.FirstRewardLevel),
+        SmallWings = 1 << (14 - CosmeticEquipmentState.FirstRewardLevel),
+        FinalWings = 1 << (15 - CosmeticEquipmentState.FirstRewardLevel)
+    }
+
     /// <summary>
     /// Lv.5-15 cosmetics are owned according to the authenticated, server-read level.
     /// Each level grants exactly one distinct inventory entry. Nothing auto-equips.
-    /// The equipped bit mask is a local presentation preference, NOT an item grant,
-    /// proof of ownership, server purchase, XP update, or multiplayer sync.
+    /// Equipment preferences are saved per account on this device. The lobby shares the equipped back rewards.
     /// </summary>
     [DefaultExecutionOrder(-100)]
     public sealed class CosmeticEquipmentState : MonoBehaviour
@@ -169,6 +177,18 @@ namespace CampusCommons.TeamProgression
                 SyncAccount();
                 if (currentUserId == null) return 0;
                 return editorPreviewActive ? editorPreviewLevel : accountLevel;
+            }
+        }
+
+        internal int SharedBackRewards
+        {
+            get
+            {
+                SyncAccount();
+                // A preview uses a separate mask. Only saved equipment from the signed-in account is shared.
+                int unlocked = (1 << Mathf.Clamp(accountLevel - FirstRewardLevel + 1, 0, RewardCount)) - 1;
+                return equippedMask & unlocked & (int)(BackReward.Cape | BackReward.Emblem |
+                    BackReward.SmallWings | BackReward.FinalWings);
             }
         }
 

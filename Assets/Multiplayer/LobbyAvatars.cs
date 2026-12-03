@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using CampusCommons.GrandLibrary;
+using CampusCommons.TeamProgression;
 using UnityEngine;
 
 namespace CampusCommons.Multiplayer
@@ -160,6 +161,7 @@ namespace CampusCommons.Multiplayer
             readonly Transform visual;
             readonly LobbyAvatarStyle style;
             LobbyAppearance appliedAppearance;
+            RemoteBackRewards backRewards;
             Animator rig;
             Transform[] seatBones;
             Quaternion[] standingPose;
@@ -225,6 +227,8 @@ namespace CampusCommons.Multiplayer
             {
                 foreach (Transform part in source)
                 {
+                    // The viewer's procedural inventory meshes can be inactive or in editor preview.
+                    if (part.name == LevelCosmeticVisuals.RootName || part.name == CharacterCosmeticEvolution.RootName) continue;
                     var joint = new GameObject(part.name).transform;
                     joint.SetParent(destination, false);
                     joint.localPosition = part.localPosition;
@@ -253,6 +257,13 @@ namespace CampusCommons.Multiplayer
                     appliedAppearance = peer.appearance;
                     RefreshRig();
                 }
+                if (!backRewards && peer.back_rewards != 0)
+                {
+                    var host = new GameObject("Back rewards");
+                    host.transform.SetParent(root, false);
+                    backRewards = host.AddComponent<RemoteBackRewards>();
+                }
+                if (backRewards) backRewards.Apply(peer.back_rewards, sitting);
                 if (seated == sitting) return;
                 seated = sitting;
                 if (visual) visual.localPosition = standingOffset + (seated ? new Vector3(0f, -.24f, -.05f) : Vector3.zero);

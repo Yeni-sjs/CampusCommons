@@ -1,0 +1,11 @@
+{
+  "id": "cc-79",
+  "title": "로비·퀴즈룸에서 상대가 장착한 보상 망토와 날개 표시",
+  "owner": "HIGHCHOI",
+  "branch": "codex/cc-79-shared-back-rewards",
+  "issue": "https://github.com/ghwls9896/CampusCommons/issues/79",
+  "scope": ["Assets/Multiplayer/", "Assets/TeamProgression/", "backend/lobby.py", "backend/tests/test_lobby.py", "docs/multiplayer/LOBBY.md"],
+  "shared_files": [],
+  "depends_on": [],
+  "validation": ["두 WebSocket 참가자의 장착·해제, 늦은 입장과 계정 레벨 제한", "Unity 6000.4.5f1 기본 및 Sunbox 모델의 로비·퀴즈룸 보상 렌더링과 착석", "기존 이동·일반 의상 메시지 호환과 미리보기 격리"]
+}

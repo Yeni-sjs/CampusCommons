@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using CampusCommons.Account;
 using CampusCommons.GrandLibrary;
+using CampusCommons.TeamProgression;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -96,15 +97,24 @@ namespace CampusCommons.Multiplayer
 
             var other = welcome.players[1];
             other.pose = new LobbyMove { x = -1, y = .1f, z = -8, yaw = 230, motion = "idle" };
-            avatars.Apply(welcome.self_id, welcome.players);
+            // Even an unowned preview effect on the viewer must not appear on a new fallback peer.
+            var preview = new GameObject(LevelCosmeticVisuals.RootName);
+            preview.transform.SetParent(player.transform.Find("Student character"), false);
+            var marker = new GameObject("Viewer-only reward");
+            marker.transform.SetParent(preview.transform, false);
+            try { avatars.Apply(welcome.self_id, welcome.players); }
+            finally { Object.Destroy(preview); }
             var remotes = Participants();
             Require(remotes.Length == 1, "A distinct player using the same nickname must be visible once.");
             var avatar = remotes[0];
+            Require(!Array.Exists(avatar.GetComponentsInChildren<Transform>(true), t => t.name == "Viewer-only reward"),
+                "The viewer's local preview leaked onto a remote participant.");
             Require(Vector3.Distance(avatar.position, new Vector3(-1, .1f, -8)) < .001f, "Incorrect first position.");
             Require(avatar.GetComponentsInChildren<Renderer>(true).Length > 0, "Remote mesh is missing.");
             Require(!avatar.GetComponentInChildren<Player>(true) && !avatar.GetComponentInChildren<Camera>(true) &&
                 !avatar.GetComponentInChildren<Collider>(true) && !avatar.GetComponentInChildren<AudioListener>(true),
                 "Remote avatar duplicated local gameplay, camera, physics, or audio.");
+            CheckBackRewards(avatars, welcome.self_id, other, avatar);
             CheckNameplates(avatars, welcome.self_id, other);
             CheckAppearance(avatars, welcome.self_id, other, avatar, player);
             avatars.Apply(welcome.self_id, new[] { welcome.players[0] });
@@ -127,7 +137,7 @@ namespace CampusCommons.Multiplayer
             Require(seated.motion == "idle", "A seated player must send a supported idle pose.");
             player.Stand();
 
-            var quizPeer = new LobbyPeer { id = "quiz", nickname = "퀴즈 친구", level = 4, pose = avatars.Sample() };
+            var quizPeer = new LobbyPeer { id = "quiz", nickname = "퀴즈 친구", level = 15, pose = avatars.Sample() };
             var lobbyPeer = new LobbyPeer { id = "lobby", nickname = "로비 친구", pose = new LobbyMove { x = 0, motion = "idle" } };
             var mafiaPeer = new LobbyPeer { id = "mafia", nickname = "마피아 친구", pose = new LobbyMove { x = 100, motion = "idle" } };
             var peers = new[] { quizPeer, lobbyPeer, mafiaPeer };
@@ -142,6 +152,7 @@ namespace CampusCommons.Multiplayer
             Require(prefabVisual ? prefabVisual.localPosition.y < standingOffset.y - .2f :
                 leg && Quaternion.Angle(leg.localRotation, Quaternion.identity) > 65f,
                 "A participant on the real quiz chair must visibly sit.");
+            CheckBackRewards(avatars, "self", quizPeer, remote);
             CheckAppearance(avatars, "self", quizPeer, remote, player);
 
             var camera = new GameObject("Quiz nameplate test camera").AddComponent<Camera>();
@@ -165,6 +176,31 @@ namespace CampusCommons.Multiplayer
             Require(player.RequestRoomExit() && player.ConfirmRoomExit(), "Could not return to the library.");
             Require(avatars.Apply("self", peers) == 1 && !remote.gameObject.activeSelf,
                 "Returning to the library must replace quiz participants with lobby participants.");
+        }
+
+        static void CheckBackRewards(LobbyAvatars avatars, string self, LobbyPeer peer, Transform avatar)
+        {
+            int originalLevel = peer.level;
+            peer.level = 15;
+            void Equip(BackReward mask)
+            {
+                peer.back_rewards = (int)mask;
+                avatars.Apply(self, new[] { peer });
+            }
+            bool Visible(string name) => Array.Exists(avatar.GetComponentsInChildren<Renderer>(),
+                r => r.enabled && r.name == name && r.sharedMaterial);
+
+            Require(!Visible("Cloth mesh") && !Visible("Golden wing outline"), "An empty slot displayed a reward.");
+            Equip(BackReward.Cape | BackReward.Emblem | BackReward.SmallWings);
+            Require(Visible("Cloth mesh") && Visible("Emblem halo") && Visible("Small wing silhouette") &&
+                !Visible("Golden wing outline"), "Missing equipped cape, emblem or small wings.");
+            Equip(BackReward.Cape | BackReward.FinalWings);
+            Require(Visible("Cloth mesh") && !Visible("Emblem halo") && !Visible("Small wing silhouette") &&
+                Visible("Golden wing outline") && Visible("Crown ray"), "The final wings did not replace the small wings.");
+            peer.level = originalLevel;
+            Equip(0);
+            Require(!Visible("Cloth mesh") && !Visible("Emblem halo") && !Visible("Small wing silhouette") &&
+                !Visible("Golden wing outline") && !Visible("Crown ray"), "Unequipping left visible reward geometry.");
         }
 
         static void CheckAppearance(LobbyAvatars avatars, string self, LobbyPeer peer, Transform remote, Player player)

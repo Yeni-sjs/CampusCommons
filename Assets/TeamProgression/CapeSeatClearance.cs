@@ -88,22 +88,32 @@ namespace CampusCommons.TeamProgression
                 }
             }
 
-            float step = Mathf.Max(0.001f, blendSpeed) * Time.unscaledDeltaTime;
-            seatedBlend = Mathf.MoveTowards(seatedBlend, sitting ? 1f : 0f, step);
+            ApplyPose(capeAnchor, standingPosition, standingScale, ref seatedBlend, sitting);
+        }
 
-            Vector3 targetPosition = standingPosition +
-                new Vector3(0f, seatedLift, -seatedBackward) * seatedBlend;
-            capeAnchor.localPosition = targetPosition;
-            capeAnchor.localScale = new Vector3(
-                standingScale.x,
-                standingScale.y * Mathf.Lerp(1f, seatedLength, seatedBlend),
-                standingScale.z);
+        internal static void ApplyRemotePose(Transform anchor, Vector3 position, Vector3 scale, ref float blend, bool sitting)
+        {
+            if (instance) instance.ApplyPose(anchor, position, scale, ref blend, sitting);
+        }
+
+        private void ApplyPose(Transform anchor, Vector3 position, Vector3 scale, ref float blend, bool sitting)
+        {
+            float step = Mathf.Max(0.001f, blendSpeed) * Time.unscaledDeltaTime;
+            blend = Mathf.MoveTowards(blend, sitting ? 1f : 0f, step);
+
+            Vector3 targetPosition = position +
+                new Vector3(0f, seatedLift, -seatedBackward) * blend;
+            anchor.localPosition = targetPosition;
+            anchor.localScale = new Vector3(
+                scale.x,
+                scale.y * Mathf.Lerp(1f, seatedLength, blend),
+                scale.z);
 
             // Runs after LevelCosmeticVisuals.LateUpdate (execution order -28000).
             // Preserve the original 2-degree idle cape sway when standing.
             float sway = Mathf.Sin(Time.time * 1.8f) * 2f;
-            capeAnchor.localRotation = Quaternion.Euler(
-                sway + seatedTilt * seatedBlend, 0f, 0f);
+            anchor.localRotation = Quaternion.Euler(
+                sway + seatedTilt * blend, 0f, 0f);
         }
 
         private void FindCape()

@@ -25,13 +25,20 @@ namespace CampusCommons.Multiplayer
         }
     }
 
+    [Serializable]
+    internal sealed class LobbyBackRewards
+    {
+        public string type = "back_rewards";
+        public int mask;
+    }
+
     // Unity fills these public fields from the #45 wire format.
 #pragma warning disable 0649
     [Serializable]
     internal sealed class LobbyPeer
     {
         public string id, nickname;
-        public int slot, level;
+        public int slot, level, back_rewards;
         public LobbyMove pose;
         public LobbyAppearance appearance;
     }
@@ -41,7 +48,7 @@ namespace CampusCommons.Multiplayer
     {
         public string type, self_id;
         public long revision;
-        public int appearance_version;
+        public int appearance_version, back_rewards_version;
         public LobbyPeer[] players;
     }
 #pragma warning restore 0649
@@ -56,6 +63,8 @@ namespace CampusCommons.Multiplayer
         int nextSequence;
         LobbyMove last;
         LobbyAppearance lastAppearance;
+        int lastBackRewards;
+        public bool SupportsBackRewards { get; private set; }
         public bool SupportsAppearance { get; private set; }
 
         public void Stop()
@@ -68,14 +77,19 @@ namespace CampusCommons.Multiplayer
 
         // LateUpdate invokes this at most ten times per second. A slow send drops
         // intermediate poses, so it cannot build a queue of stale positions.
-        public void Publish(LobbyMove pose, LobbyAppearance appearance)
+        public void Publish(LobbyMove pose, LobbyAppearance appearance, int backRewards)
         {
             if (!pendingSend.IsCompleted || socket?.State != WebSocketState.Open) return;
-            string style = null, movement = null;
+            string style = null, movement = null, rewards = null;
             if (SupportsAppearance && appearance != null && !appearance.Matches(lastAppearance))
             {
                 style = JsonUtility.ToJson(appearance);
                 lastAppearance = appearance;
+            }
+            if (SupportsBackRewards && backRewards != lastBackRewards)
+            {
+                rewards = JsonUtility.ToJson(new LobbyBackRewards { mask = backRewards });
+                lastBackRewards = backRewards;
             }
             if (pose.ChangedSince(last))
             {
@@ -83,14 +97,15 @@ namespace CampusCommons.Multiplayer
                 movement = JsonUtility.ToJson(pose);
                 last = pose;
             }
-            if (style != null || movement != null) pendingSend = SendAsync(style, movement);
+            if (style != null || movement != null || rewards != null) pendingSend = SendAsync(style, rewards, movement);
         }
 
-        async Task SendAsync(string style, string movement)
+        async Task SendAsync(string style, string rewards, string movement)
         {
             try
             {
                 if (style != null) await SendText(style);
+                if (rewards != null) await SendText(rewards);
                 if (movement != null) await SendText(movement);
             }
             catch (Exception)
@@ -131,7 +146,11 @@ namespace CampusCommons.Multiplayer
 
                     lifetime.Token.ThrowIfCancellationRequested();
                     var frame = JsonUtility.FromJson<LobbyFrame>(Encoding.UTF8.GetString(buffer, 0, length));
-                    if (frame?.type == "welcome") SupportsAppearance = frame.appearance_version == 1;
+                    if (frame?.type == "welcome")
+                    {
+                        SupportsAppearance = frame.appearance_version == 1;
+                        SupportsBackRewards = frame.back_rewards_version == 1;
+                    }
                     apply(frame);
                     if (frame.type == "welcome") lifetime.CancelAfter(Timeout.Infinite);
                 }
