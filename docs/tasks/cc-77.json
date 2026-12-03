@@ -1,0 +1,15 @@
+{
+  "id": "cc-77",
+  "title": "운영 로비와 퀴즈룸의 두 계정 의상 동기화 검증",
+  "owner": "HIGHCHOI",
+  "branch": "codex/cc-77-render-outfit-verification",
+  "issue": "https://github.com/ghwls9896/CampusCommons/issues/77",
+  "scope": ["docs/tasks/cc-58.md", "docs/tasks/cc-77.md"],
+  "shared_files": [],
+  "depends_on": ["#59", "#33"],
+  "validation": [
+    "Render 배포 커밋과 실제 게임 계정 두 개의 WebSocket 입장·외형 전파·재접속 확인",
+    "macOS Unity 6000.4.5f1 클라이언트 두 개에서 로비·퀴즈룸의 상대 의상 메시와 색상 확인",
+    "배포 커밋의 백엔드 pytest와 작업 범위 검사"
+  ]
+}
