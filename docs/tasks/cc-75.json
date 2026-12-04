@@ -1,0 +1,31 @@
+{
+  "id": "cc-75",
+  "title": "STYLE SHOP 상품 아이콘, 인벤토리 7탭, 기본 의상 및 상점 이펙트",
+  "owner": "GongBeak",
+  "branch": "feat/cc-75-shop-main",
+  "issue": "https://github.com/ghwls9896/CampusCommons/issues/75",
+  "scope": [
+    "Assets/TeamShop/",
+    "Assets/TeamShop.meta",
+    "Assets/Resources/TeamShop/",
+    "Assets/Resources/TeamShop.meta",
+    "Assets/TeamInventory/LibraryInventoryUI.cs",
+    "Assets/TeamAvatar/LibraryAvatarCustomizerUI.cs"
+  ],
+  "shared_files": [],
+  "depends_on": [
+    "#33",
+    "#59"
+  ],
+  "validation": [
+    "Unity 6000.4.5f1 compile: no C# errors (pending reviewer/local editor verification)",
+    "NPC F-key shop opens and grants test item (local Play Mode test required)",
+    "7-tab inventory categories, item icon names and starter items (local Play Mode test required)",
+    "Right-click equip/unequip each item; starter vs shop clothing mutually exclusive (local Play Mode test required)",
+    "Verify four shop cosmetics show on character and level rewards equip independently (local Play Mode test required)",
+    "Existing account appearance sync and per-account PlayerPrefs grants preserved",
+    "No Sunbox source assets, secrets, shared scene/Player.cs committed",
+    "Run Tools/team/check.py with base origin/main",
+    "Coin withdrawal / DB purchases remain unimplemented; price policy in Issue #75"
+  ]
+}

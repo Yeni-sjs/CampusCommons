@@ -398,6 +398,16 @@ namespace CampusCommons.GrandLibrary
                       "appearance save path. Re-login should restore this look.");
         }
 
+        // Shop-side clothing changes must use the same pending/cloud path as
+        // #59 C-key customization. Never open clothing controls in the C-key UI.
+        // Do not permit writes during the first-setup flow.
+        public bool TrySaveShopAppearance()
+        {
+            if (firstSetupRequired || !avatar || appearanceSession == null ||
+                !appearanceSession.IsAuthenticated) return false;
+            return SaveAppearance(true);
+        }
+
         private static int Wrap(int value, int count) =>
             count > 0 ? (value % count + count) % count : 0;
 
@@ -625,6 +635,7 @@ namespace CampusCommons.GrandLibrary
         public void Initialize(GameObject avatar) { }
         public void Toggle() { }
         public void Close() { }
+        public bool TrySaveShopAppearance() { return false; }
     }
 }
 #endif
