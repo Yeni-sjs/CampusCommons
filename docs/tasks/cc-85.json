@@ -1,0 +1,17 @@
+{
+  "id": "cc-85",
+  "title": "Unity 라이어 게임 전용 FastAPI 서버",
+  "owner": "Yeni-sjs",
+  "branch": "codex/liar-game-unity-backend",
+  "issue": "https://github.com/ghwls9896/CampusCommons/issues/85",
+  "scope": [
+    "backend/liar_game/"
+  ],
+  "shared_files": [],
+  "depends_on": [],
+  "validation": [
+    "PR #84와 네 게임 API의 요청 및 응답 비교",
+    "합성 PDF HTTP 계약 검사",
+    "Unity 6000.4.5f1과 로컬 Qwen으로 업로드부터 결과 공개까지 검사"
+  ]
+}
