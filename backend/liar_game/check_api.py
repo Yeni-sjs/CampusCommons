@@ -14,7 +14,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from . import app as service
 
 
-def study_pdf() -> bytes:
+def study_pdf(lines=None) -> bytes:
     writer = PdfWriter()
     page = writer.add_blank_page(595, 842)
     page[NameObject("/Resources")] = DictionaryObject({
@@ -26,7 +26,7 @@ def study_pdf() -> bytes:
             }),
         }),
     })
-    sentences = (
+    lines = lines or (
         "Stack:",
         "A Stack removes the last item added first. A Stack is useful for undo operations.",
         "Queue:",
@@ -34,7 +34,7 @@ def study_pdf() -> bytes:
     )
     stream = DecodedStreamObject()
     stream.set_data(
-        ("BT /F1 12 Tf 40 800 Td " + " ".join(f"({line}) Tj 0 -20 Td" for line in sentences) + " ET").encode()
+        ("BT /F1 12 Tf 40 800 Td " + " ".join(f"({line}) Tj 0 -20 Td" for line in lines) + " ET").encode()
     )
     page.replace_contents(stream)
     with io.BytesIO() as output:
@@ -85,6 +85,90 @@ class UnityApiChecks(unittest.TestCase):
         self.assertEqual(result.status_code, 413)
         self.assertFalse(service.SESSIONS)
         self.assertTrue(self.upload())
+
+    def test_ranks_explanations_before_limit_and_filters_generic_headings(self):
+        topics = [f"Minor Topic {index}" for index in range(22)]
+        early = [f"{name}: This label appears in a short definition." for name in topics]
+        pages = ["\n".join(early + [
+            "사용 방법",
+            "개념 설명",
+            "핵심 차이 비교",
+            "정렬 조건",
+            "아래에 나타난 예제를 한 번 더 확인하세요.",
+            "밀도",
+            "밀도는 물체의 질량을 부피로 나눈 물리량이다.",
+            "힘은 물체의 속도나 운동 방향을 바꿀 수 있는 물리량이다.",
+            "과거의 기록은 오래된 일의 순서를 정리한 문서다.",
+        ]), "밀도는 같은 부피에서 질량을 비교하는 데 쓰인다."]
+        concepts = [item.name for item in service.candidate_concepts(pages)]
+        self.assertEqual(len(concepts), 18)
+        self.assertEqual(concepts[:2], ["밀도", "힘"])
+        self.assertTrue({"사용 방법", "개념 설명", "핵심 차이 비교", "정렬 조건"}.isdisjoint(concepts))
+
+    def test_deduplicates_an_explicit_alias(self):
+        pages = [
+            "확산 (Diffusion)\n"
+            "확산이란 입자가 농도가 높은 곳에서 낮은 곳으로 퍼지는 현상이다.\n"
+            "Diffusion is a movement of particles down a concentration gradient.\n"
+            "대류는 유체가 이동하면서 열을 전달하는 과정이다."
+        ]
+        self.assertEqual([item.name for item in service.candidate_concepts(pages)], ["확산", "대류"])
+
+    def test_combines_wrapped_definitions_and_recognizes_comparison_heading(self):
+        pages = [
+            "관성\n관성이란 외부의 힘이 작용하지 않을 때\n"
+            "물체가 현재의 운동 상태를 그대로 유지하는 성질이다.\n"
+            "운동량은 물체의 질량과 속도를 곱한 물리량이다.\n"
+            "관성과 운동량의 차이"
+        ]
+        items = {item.name: item for item in service.candidate_concepts(pages)}
+        self.assertEqual(set(items), {"관성", "운동량"})
+        self.assertEqual(items["관성"].compared_with, {"운동량"})
+        self.assertTrue(any("작용하지 않을 때 물체가" in line for line in items["관성"].evidence))
+
+    def test_upload_distinguishes_pdf_text_failure_from_insufficient_concepts(self):
+        blank = io.BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(595, 842)
+        writer.write(blank)
+        no_text = self.client.post("/api/upload", files={"pdf": ("blank.pdf", blank.getvalue())})
+        no_concepts = self.client.post("/api/upload", files={"pdf": (
+            "guide.pdf", study_pdf(("Usage Guide:", "Please select two labels before you continue.")),
+        )})
+        self.assertEqual(no_text.status_code, 400)
+        self.assertIn("OCR", no_text.json()["detail"])
+        self.assertEqual(no_concepts.status_code, 422)
+        self.assertIn("두 개 찾지 못했어요", no_concepts.json()["detail"])
+        self.assertFalse(service.SESSIONS)
+
+    def test_short_korean_label_maps_to_grounded_concept_through_vote(self):
+        pages = [
+            "스택 (Stack)\n스택은 방금 넣은 항목을 가장 먼저 꺼내는 자료구조다.\n"
+            "큐 (Queue)\n큐는 먼저 입력한 항목을 가장 먼저 꺼내는 자료구조다."
+        ]
+        with patch.object(service, "PdfReader") as read:
+            read.return_value.is_encrypted = False
+            read.return_value.pages = [unittest.mock.MagicMock(extract_text=lambda: pages[0])]
+            response = self.client.post("/api/upload", files={"pdf": ("study.pdf", self.pdf)})
+        self.assertEqual(response.status_code, 200, response.text)
+        menu = response.json()
+        self.assertCountEqual(menu["concepts"], ["스택", "큐 (Queue)"])
+        request = {"session_id": menu["session_id"], "first_concept": "큐 (Queue)"}
+        self.assertEqual(self.client.post("/api/start", json={**request, "second_concept": "Queue"}).status_code, 400)
+        with (
+            patch.object(service.secrets, "randbelow", side_effect=[0, 5]),
+            patch.object(service, "prepare_dialogue", return_value=generated_round()) as generate,
+        ):
+            start = self.client.post("/api/start", json={**request, "second_concept": "스택"})
+            self.assertEqual(start.status_code, 200, start.text)
+            self.assertEqual(generate.call_args.args[1:3], ("큐", "스택"))
+        ids = {"session_id": menu["session_id"], "round_id": start.json()["round_id"]}
+        for progress in range(2, 8):
+            self.assertEqual(self.client.post("/api/next", json={**ids, "progress": progress}).status_code, 200)
+        result = self.client.post("/api/vote", json={**ids, "candidate": 5})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertTrue(result.json()["correct"])
+        self.assertEqual(result.json()["concept"], "큐")
 
     def test_requires_two_distinct_pdf_concepts(self):
         token = self.upload()

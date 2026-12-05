@@ -4,9 +4,11 @@ import json
 import os
 import re
 import secrets
+import unicodedata
 import urllib.request
 from dataclasses import dataclass, field
 from threading import Lock
+from time import perf_counter
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
@@ -15,6 +17,7 @@ from pypdf.errors import DependencyError, PdfReadError
 
 app = FastAPI(title="CampusCommons Unity Liar Game", openapi_url=None)
 MAX_UPLOAD = 40 * 1024 * 1024
+MAX_CONCEPTS = 18
 NAMES = ['지민', '서준', '하린', '도윤', '수아', '민재']
 PERSONAS = [
     "핵심 조건부터 담백하게 짚어 줘.",
@@ -24,7 +27,56 @@ PERSONAS = [
     "어떤 조건에서 성립하는지 짚어 줘.",
     "실제로 뭐가 달라지는지 일상적인 말로 들려줘.",
 ]
-STOP = {'그리고','하지만','그래서','이러한','이것은','때문에','있습니다','합니다','경우에','사용하여','통해서','데이터','문제','방법','설명','정의','내용','학습','사용','관련','기능','학생','교수','AI','PDF'}
+# These are document functions, not subject-area vocabulary. A multiword topic is
+# excluded only if every word is editorial (e.g. "핵심 원리" but not "불확정성 원리").
+EDITORIAL_WORDS = frozenset("""
+    개념 설명 정의 내용 개요 정리 요약 참고 심화 안내 주의 주의할 점 비교 차이 원리 표 항목
+    핵심 주요 대표 기본 일반적 일반 필요 필수 권장 추천 제시어 후보 조합 선택 방법 사용 설치
+    입력 출력 삽입 삭제 위치 설계 방식 처리 순서 사례 예시 예제 시험 테스트 자료 기준 확인
+    검증 요구 조건 단계 과정 목표 목차 차례 소개 추가 결론 풀이 실습 연습 문제 한글 문서
+    특징 최악의 최선의 평균의 경우 결과 관찰 작성 준비 절차 체크 요구사항 있습니다 합니다
+    됩니다 해당 그것 이 그 본 모든 각 단순 주로 일반적으로 AI NPC PDF
+    overview introduction summary glossary guide notes chapter section description definition
+    key core basic overview main concepts concept comparison compare differences difference
+    example examples instructions procedure method usage how to use requirements condition
+    conditions worst best case expected result reference references page sample test exercises
+    input output insert delete setup conclusion analysis note contents and or the a an
+""".casefold().split())
+HEADING_PREFIX = re.compile(r"^(?:[•●▪◆■‣#]+\s*|\d{1,3}(?:\.\d{1,3})*[.)]\s+)")
+HEADING_PAIR = re.compile(r"\s*(?:↔|⇔|/)\s*|\s+(?:vs\.?|versus)\s+", re.IGNORECASE)
+KOREAN_HEADING_PAIR = re.compile(r"^(.+?)(?:와|과)\s+(.+?)(?:의)?\s+(?:비교|차이|차이점)$")
+CONCEPT_LABEL = re.compile(r"[가-힣A-Za-z][가-힣A-Za-z0-9 +·\-–]{0,59}")
+KOREAN_SUBJECT = re.compile(
+    r"^(?P<label>[가-힣A-Za-z][가-힣A-Za-z0-9 +·\-–]{0,59}?(?:\s*\([^()]{1,60}\))?)"
+    r"(?P<marker>이란|란|은|는)\s+(?P<body>.+)$"
+)
+ENGLISH_SUBJECT = re.compile(
+    r"^(?:(?:the|a|an)\s+)?"
+    r"(?P<label>[A-Za-z][A-Za-z0-9 +\-–]{0,59}?(?:\s*\([^()]{1,60}\))?)"
+    r"\s+(?P<marker>is defined as|refers to|is a|is an|is the|means|is|are|"
+    r"describes?|defines?|represents?|uses?|includes?|involves?|removes?|preserves?)\s+(?P<body>.+)$",
+    re.IGNORECASE,
+)
+DEFINITION_MARKER = re.compile(
+    r"이란|란|is defined as|refers to|means|is a|is an|is the", re.IGNORECASE
+)
+KOREAN_DEFINITION = re.compile(
+    r"(?:이다|말한다|뜻한다|일컫는다|(?:개념|방식|구조|현상|과정|제도|원리|이론|관계|상태)다)[.。!?]?\s*$"
+)
+DOCUMENT_PARTICLE = re.compile(r"^(?:이|그|본|해당|다음|아래|위|모든|각|주로|일반적으로|단순)\s")
+NON_CONCEPT_ENDING = re.compile(r"(?:입니다|합니다|습니다|한다|된다|있다|없다|하|되|하는|되는|할지|될지|하지만|그리고)$")
+INSTRUCTION = re.compile(
+    r"(?:하세요|하십시오|하시오|누릅니다|업로드합니다|선택합니다|입력합니다|해야 합니다|해야 한다)[.。!?]?$"
+    r"|^(?:please|click|select|upload|enter|step\s+\d+)\b",
+    re.IGNORECASE,
+)
+PARENS = re.compile(r"\(([^()\n]{1,60})\)")
+KOREAN_PARTICLES = (
+    "으로부터", "에게서", "에서부터", "이라는", "이라고", "에서는", "에서도", "으로는",
+    "로부터", "에게", "에는", "에도", "에서", "으로", "까지", "부터", "보다", "처럼",
+    "하고", "이란", "이며", "이라", "이고", "이나", "와는", "과는", "은", "는", "이",
+    "가", "을", "를", "의", "에", "도", "만", "와", "과", "로", "나", "란", "뿐",
+)
 
 
 @dataclass
@@ -42,6 +94,7 @@ class Round:
 @dataclass
 class Session:
     pages: list[str] = field(default_factory=list)
+    concept_labels: dict[str, str] = field(default_factory=dict)
     game: Round | None = None
     preparing: bool = False
     lock: Lock = field(default_factory=Lock, repr=False)
@@ -85,34 +138,213 @@ def sentences(text):
     return [x.strip() for x in re.split(r'(?<=[.!?。])\s+|\n+', text) if len(x.strip()) > 12]
 
 
-def candidate_concepts(pages):
-    text = '\n'.join(pages)
-    # Academic PDFs often define terms in a heading, parentheses, or before a colon.
-    candidates = []
-    for pat in [
-        r'([가-힣A-Za-z][가-힣A-Za-z0-9 +/\-]{2,28})\s*\(([A-Za-z][A-Za-z0-9 \-]{2,35})\)',
-        r'(?:^|\n)\s*([가-힣A-Za-z][가-힣A-Za-z0-9 +/\-]{2,25})\s*(?:\n|:)'
-    ]:
-        for m in re.finditer(pat, text):
-            term = m.group(1).strip(' -:')
-            if 2 <= len(term) <= 30 and term not in STOP and term not in candidates:
-                candidates.append(term)
-    # Fall back to repeated Korean nouns (not semantic extraction).
-    counts = {}
-    for m in re.finditer(r'(?<![가-힣])([가-힣]{3,12})(?![가-힣])', text):
-        w = m.group(1)
-        if w not in STOP and not w.endswith(('합니다', '입니다', '됩니다')):
-            counts[w] = counts.get(w, 0) + 1
-    candidates += [w for w, n in sorted(counts.items(), key=lambda x: -x[1]) if n >= 2 and w not in candidates]
-    return candidates[:18]
+@dataclass
+class ConceptCandidate:
+    name: str
+    headings: set[int] = field(default_factory=set)
+    evidence: dict[str, int] = field(default_factory=dict)
+    aliases: set[str] = field(default_factory=set)
+    compared_with: set[str] = field(default_factory=set)
+    heading_context: set[str] = field(default_factory=set)
 
 
-def term_pattern(term):
+def concept_key(name: str) -> str:
+    return "".join(name.casefold().split())
+
+
+def concept_title(text: str) -> str:
+    name = safe_excerpt(text.strip(" \t:：-–·"), 61)
+    words = name.casefold().split()
+    if (
+        not CONCEPT_LABEL.fullmatch(name)
+        or not 1 <= len(words) <= 7
+        or (len(name) < 2 and name.isascii())
+        or all(word in EDITORIAL_WORDS for word in words)
+        or DOCUMENT_PARTICLE.search(name)
+        or NON_CONCEPT_ENDING.search(name)
+    ):
+        return ""
+    return name
+
+
+def label_and_aliases(text: str) -> tuple[str, set[str]]:
+    base, opening, suffix = text.partition("(")
+    name = concept_title(base)
+    aliases = set()
+    if name and opening and suffix.rstrip().endswith(")"):
+        for part in suffix.rstrip()[:-1].split(","):
+            alias = concept_title(part)
+            if alias and bilingual_or_acronym(name, alias):
+                aliases.add(alias)
+    return name, aliases
+
+
+def bilingual_or_acronym(name: str, alias: str) -> bool:
+    return bool(re.search(r"[가-힣]", name)) != bool(re.search(r"[가-힣]", alias)) or bool(
+        re.fullmatch(r"[A-Z][A-Z0-9-]{1,11}", name) or re.fullmatch(r"[A-Z][A-Z0-9-]{1,11}", alias)
+    )
+
+
+def explanatory_statement(text: str) -> bool:
+    if len("".join(text.split())) < 16 or INSTRUCTION.search(text) or text.endswith(("?", "？")):
+        return False
+    if re.search(r"[가-힣]", text):
+        return bool(re.search(r"(?:다|요|해|있어|돼|이야)[.。!]?$", text))
+    return len(text.split()) >= 5 and text.endswith((".", "!"))
+
+
+def concept_lines(text: str):
+    lines = unicodedata.normalize("NFKC", text).splitlines()
+    pending = ""
+    for raw in lines:
+        line = " ".join(HEADING_PREFIX.sub("", raw.strip()).split())
+        subject = KOREAN_SUBJECT.match(line) or ENGLISH_SUBJECT.match(line)
+        has_subject = subject is not None and bool(concept_title(subject["label"].partition("(")[0]))
+        if pending:
+            # A complete continuation can finish a wrapped definition.
+            if line and not has_subject and explanatory_statement(line) and not HEADING_PREFIX.match(raw.strip()):
+                yield f"{pending} {line}"
+                pending = ""
+                continue
+            yield pending
+            pending = ""
+        if has_subject and not line.endswith((".", "。", "!", "?")) and len(subject["body"].split()) >= 3:
+            pending = line
+        elif line:
+            yield line
+    if pending:
+        yield pending
+
+
+def candidate_concepts(pages: list[str]) -> list[ConceptCandidate]:
+    pool: dict[str, ConceptCandidate] = {}
+    normalized_pages = [list(concept_lines(text)) for text in pages]
+
+    def remember(label):
+        name, aliases = label_and_aliases(label)
+        if not name:
+            return None
+        candidate = pool.setdefault(concept_key(name), ConceptCandidate(name))
+        candidate.aliases.update(aliases)
+        return candidate
+
+    for number, lines in enumerate(normalized_pages, start=1):
+        pending_heading = None
+        for line in filter(None, lines):
+            heading, colon, description = re.split(r"([:：])", line, maxsplit=1) if re.search(r"[:：]", line) else (line, "", "")
+            pair_title = description if colon and not concept_title(heading) else heading
+            korean_pair = KOREAN_HEADING_PAIR.fullmatch(pair_title)
+            pair = korean_pair.groups() if korean_pair else HEADING_PAIR.split(pair_title)
+            if len(pair) == 2:
+                left, right = (remember(item) for item in pair)
+                if left and right and left is not right:
+                    left.compared_with.add(concept_key(right.name))
+                    right.compared_with.add(concept_key(left.name))
+
+            statements = [part for part in re.split(r"(?<=[.!?。])\s+", line) if explanatory_statement(part)]
+            labelled = remember(heading) if len(pair) == 1 and (colon or not statements) else None
+            if labelled:
+                labelled.headings.add(number)
+                pending_heading = labelled
+                if colon and explanatory_statement(description):
+                    labelled.evidence[description] = 2
+                    pending_heading = None
+                continue
+            if not statements:
+                pending_heading = None
+                continue
+
+            for statement in statements:
+                match = KOREAN_SUBJECT.match(statement) or ENGLISH_SUBJECT.match(statement)
+                subject = remember(match["label"]) if match and explanatory_statement(match["body"]) else None
+                if subject:
+                    marker = match["marker"]
+                    explicit = DEFINITION_MARKER.fullmatch(marker) or KOREAN_DEFINITION.search(match["body"])
+                    subject.evidence[statement] = 3 if explicit else 2
+                elif pending_heading:
+                    pending_heading.heading_context.add(statement)
+            pending_heading = None
+
+    # Bare headings also appear as table labels. Require a named explanation,
+    # or more than one independent explanatory sentence under the heading.
+    subjects = [item for item in pool.values() if item.evidence]
+    subject_patterns = [term_pattern(item.name, whole_korean=True) for item in subjects]
+    supported = {}
+    for key, item in pool.items():
+        if not item.evidence and item.heading_context:
+            context = {
+                sentence for sentence in item.heading_context
+                if not any(pattern.search(sentence) for pattern in subject_patterns)
+            }
+            if len(context) >= 2:
+                item.evidence.update(dict.fromkeys(context, 1))
+        strong_evidence = any(weight == 3 for weight in item.evidence.values())
+        if item.evidence and (strong_evidence or item.headings or item.compared_with or len(item.evidence) >= 2):
+            supported[key] = item
+    if not supported:
+        return []
+
+    # Resolve aliases in references such as "큐(Queue)를 사용한다" only against names
+    # that already have explanatory evidence, so nearby prose cannot become an alias.
+    for line in (line for page in normalized_pages for line in page if "(" in line):
+        for match in PARENS.finditer(line):
+            words = line[:match.start()].split()[-7:]
+            alias = concept_title(match[1])
+            if not alias:
+                continue
+            for offset in range(len(words)):
+                topic = supported.get(concept_key(" ".join(words[offset:])))
+                if topic and bilingual_or_acronym(topic.name, alias):
+                    topic.aliases.add(alias)
+                    break
+
+    def priority(item):
+        mentions = term_pattern(item.name, whole_korean=True).finditer
+        counts = [sum(1 for _ in mentions(page)) for page in pages]
+        return (
+            max(item.evidence.values()),
+            bool(item.headings),
+            sum(item.evidence.values()),
+            sum(count > 0 for count in counts),
+            sum(counts),
+            len(item.compared_with & supported.keys()),
+        )
+
+    ranked = sorted(supported.values(), key=priority, reverse=True)
+    aliases_to_keys = {}
+    for item in ranked:
+        for alias in item.aliases:
+            aliases_to_keys.setdefault(concept_key(alias), set()).add(concept_key(item.name))
+    used = set()
+    selected = []
+    for item in ranked:
+        key = concept_key(item.name)
+        aliases = {
+            alias for alias in item.aliases
+            if len(aliases_to_keys[concept_key(alias)]) == 1
+        }
+        keys = {key, *(concept_key(alias) for alias in aliases)}
+        if keys & used:
+            continue
+        item.aliases = aliases
+        selected.append(item)
+        used.update(keys)
+        if len(selected) == MAX_CONCEPTS:
+            break
+    return selected
+
+
+def term_pattern(term, *, whole_korean=False):
     pattern = r"\s+".join(re.escape(word) for word in term.split())
     if re.match(r"[A-Za-z0-9]", term[0]):
         pattern = r"(?<![A-Za-z0-9_])" + pattern
+    elif whole_korean or len(term) == 1:
+        pattern = r"(?<![가-힣A-Za-z0-9_])" + pattern
     if re.match(r"[A-Za-z0-9]", term[-1]):
         pattern += r"(?![A-Za-z0-9_])"
+    elif whole_korean or len(term) == 1:
+        particles = "|".join(KOREAN_PARTICLES)
+        pattern += rf"(?=(?:{particles})?(?![가-힣A-Za-z0-9_]))"
     return re.compile(pattern, re.IGNORECASE)
 
 
@@ -427,13 +659,36 @@ def upload(pdf: UploadFile = File(...)):
     if len("".join(pages).strip()) < 30:
         raise HTTPException(400, "추출 가능한 텍스트가 부족합니다. 스캔 PDF는 OCR이 필요합니다.")
 
+    analysis_started = perf_counter()
+    try:
+        candidates = candidate_concepts(pages)
+    except (ValueError, re.error) as error:
+        raise HTTPException(
+            422, "PDF 텍스트는 읽었지만 제시어를 분석하지 못했어요. 다른 자료로 다시 시도해 주세요."
+        ) from error
+    finally:
+        elapsed_ms = (perf_counter() - analysis_started) * 1000
+        print(f"[LiarGame] concept analysis: {len(pages)} pages, {elapsed_ms:.1f} ms", flush=True)
+    if len(candidates) < 2:
+        raise HTTPException(
+            422, "PDF에서 설명 근거가 있는 서로 다른 제시어를 두 개 찾지 못했어요. 개념 설명이 더 많은 PDF로 다시 시도해 주세요."
+        )
+
+    # One-syllable terms need a display label long enough for the current Unity input.
+    labels = {}
+    for candidate in candidates:
+        label = candidate.name
+        if len(label) == 1:
+            alias = min(candidate.aliases, key=lambda text: (len(text), text.casefold()), default="")
+            label = f"{label} ({alias})" if alias else f"‘{label}’"
+        labels[label] = candidate.name
     session_id = secrets.token_urlsafe(18)
-    SESSIONS[session_id] = Session(pages=pages)
+    SESSIONS[session_id] = Session(pages=pages, concept_labels=labels)
     return {
         "session_id": session_id,
         "filename": pdf.filename,
         "pages": len(pages),
-        "concepts": candidate_concepts(pages),
+        "concepts": list(labels),
         "excerpt": safe_excerpt(" ".join(pages), 260),
     }
 
@@ -445,6 +700,8 @@ def start(r: StartRequest):
     second = " ".join(r.second_concept.split())
     if min(len(first), len(second)) < 2:
         raise HTTPException(400, '두 제시어를 각각 두 글자 이상 입력하세요.')
+    first = uploaded.concept_labels.get(first, first)
+    second = uploaded.concept_labels.get(second, second)
     first_names = {first, *aliases_for(uploaded.pages, first)}
     second_names = {second, *aliases_for(uploaded.pages, second)}
     if {name.casefold() for name in first_names} & {name.casefold() for name in second_names}:
