@@ -427,6 +427,24 @@ class UnityApiChecks(unittest.TestCase):
         self.assertIsNone(service.SESSIONS[session].game)
         self.assertFalse(service.SESSIONS[session].preparing)
 
+    def test_pdf_reference_followed_by_a_korean_particle_is_not_a_clue(self):
+        line = "PDF에서는 두 개념이 차이를 시험하기 좋은 조합이라고 말해."
+        issue = service.clue_issue(line, re.compile("동적 계획법|Queue"))
+        self.assertEqual(issue[0], "clue_format")
+
+    def test_definition_is_kept_when_the_next_wrapped_sentence_is_an_instruction(self):
+        pages = [
+            "동적 계획법 ↔ 그리디 알고리즘 : 차이를 시험하기 좋은 조합입니다.",
+            "동적 계획법은 이미 계산한 부분 문제의 답을 저장해 반복 계산을 줄이는 방식이다. 적용할 때는\n"
+            "문제를 상태와 점화식으로 나타낼 수 있는지 확인해야 한다.",
+        ]
+        evidence = service.evidence_for(pages, "동적 계획법", "큐")
+        self.assertEqual(evidence, [
+            (2, "동적 계획법은 이미 계산한 부분 문제의 답을 저장해 반복 계산을 줄이는 방식이다.")
+        ])
+        proof = service.pdf_reference_text(pages, "동적 계획법", "큐", evidence)
+        self.assertNotIn("시험하기 좋은 조합", proof)
+
     def test_prefers_a_wrapped_definition_to_boilerplate_and_unrelated_mentions(self):
         pages = [
             "제시어 후보: 큐 / 스택\n너비 우선 탐색에서는 큐(Queue)를 사용한다.",

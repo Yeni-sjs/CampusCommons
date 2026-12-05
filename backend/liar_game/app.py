@@ -381,8 +381,9 @@ def evidence_for(pages, term, other_term):
                 if not continuation.strip() or line.endswith((".", "。", "!", "?")):
                     break
                 line = safe_excerpt(f"{line} {continuation}", 390)
-            if explanatory_statement(line):
-                named.append((page, line))
+            statements = [sentence for sentence in sentences(line) if explanatory_statement(sentence)]
+            if statements and is_named_explanation(statements[0], term):
+                named.append((page, " ".join(statements)))
         mentions.extend(
             (page, safe_excerpt(sentence, 390)) for sentence in sentences(text)
             if match(sentence) and explanatory_statement(sentence)
@@ -516,7 +517,7 @@ def clue_issue(clue, answer_pattern):
         return "field_length", "12~130자 안에서 한 문장으로 설명해."
     if (
         not re.search(r"[가-힣]", clue)
-        or re.search(r"[\r\n?？]|\bPDF\b", clue, re.IGNORECASE)
+        or re.search(r"[\r\n?？]|(?<![A-Za-z0-9_])PDF(?![A-Za-z0-9_])", clue, re.IGNORECASE)
         or re.search(r"[.!。！…]", clue.rstrip(".!。！…”’"))
     ):
         return "clue_format", "PDF에서 뒷받침하는 사실 하나를 한국어 한 문장으로 써."
@@ -583,7 +584,7 @@ def dialogue_prompt(keys, tasks, sources, *, candidates=None, feedback=None):
 {submitted}
 각 키의 내용을 배정된 PDF 근거로 확인하고 독립적으로 판정해. PDF가 명시하거나 직접 뒷받침하는 사실만 true야.
 처리 순서, 방향, 조건을 특히 확인해. 주장이 여러 개면 전부 맞아야 해. 근거가 없거나 반대인 사실이 하나라도 있으면 해당 키만 false야.
-두 개념의 차이는 양쪽 근거를 대조해. 문장의 높임말, 말끝, 개념 이름 사용은 이 사실 판정에서 평가하지 마.
+문서 사용 안내와 제시어 추천은 개념에 대한 사실로 인정하지 마. 두 개념의 차이는 양쪽 근거를 대조해. 문장의 높임말, 말끝, 개념 이름 사용은 이 사실 판정에서 평가하지 마.
 요청된 키와 true/false만 있는 JSON 객체를 반환해."""
     retry = ""
     if feedback:
