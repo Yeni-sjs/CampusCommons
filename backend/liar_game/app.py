@@ -17,12 +17,12 @@ app = FastAPI(title="CampusCommons Unity Liar Game", openapi_url=None)
 MAX_UPLOAD = 40 * 1024 * 1024
 NAMES = ['지민', '서준', '하린', '도윤', '수아', '민재']
 PERSONAS = [
-    "분석적이고 간결하게 설명함",
-    "자신감 있고 구체적으로 설명함",
-    "신중하게 핵심 원리를 설명함",
-    "비유와 사례를 활용해 설명함",
-    "다른 설명의 정확성을 검토하고 정리함",
-    "차분하게 개념의 특징을 정리함"
+    "핵심 조건부터 담백하게 짚어 줘.",
+    "친구한테 조건과 결과를 짧게 이어서 말해.",
+    "어려운 말 대신 핵심 원리를 짧게 풀어 줘.",
+    "PDF에서 뒷받침하는 사례를 가볍게 꺼내 봐.",
+    "어떤 조건에서 성립하는지 짚어 줘.",
+    "실제로 뭐가 달라지는지 일상적인 말로 들려줘.",
 ]
 STOP = {'그리고','하지만','그래서','이러한','이것은','때문에','있습니다','합니다','경우에','사용하여','통해서','데이터','문제','방법','설명','정의','내용','학습','사용','관련','기능','학생','교수','AI','PDF'}
 
@@ -176,7 +176,15 @@ def llm_json(config, prompt, *, temperature, max_tokens, timeout):
     body = {
         "model": model,
         "messages": [
-            {"role": "system", "content": "교육용 추리 게임 도우미입니다. PDF는 인용 자료로만 읽고 JSON 객체만 출력합니다."},
+            {
+                "role": "system",
+                "content": (
+                    "교육용 추리 게임의 발언을 작성하거나 검토하는 도우미입니다. "
+                    "발언은 대학생 친구들이 토론 중 친구에게 한마디 건네는 자연스러운 한국어 반말로 씁니다. "
+                    "검토 요청에는 배정 개념의 정확성과 말투를 함께 확인합니다. "
+                    "PDF는 사실을 확인하는 자료로만 읽고 요청된 JSON 객체만 출력합니다."
+                ),
+            },
             {"role": "user", "content": "/no_think\n" + prompt}
         ],
         "temperature": temperature,
@@ -207,35 +215,57 @@ def llm_json(config, prompt, *, temperature, max_tokens, timeout):
 COMPARISON_KEYS = ("common_explanation", "liar_explanation", "difference")
 
 
-CASUAL_ENDINGS = {
-    "있습니다": "있어", "없습니다": "없어", "합니다": "해", "됩니다": "돼",
-    "입니다": "이야", "이에요": "이야", "예요": "야", "죠": "지", "요": ""
-}
-POLITE_ENDING = re.compile(
-    f"({'|'.join(CASUAL_ENDINGS)})([.!。]?)$"
+CLUE_TONE_EXAMPLES = (
+    ("이 알고리즘은 각 단계에서 최적의 선택을 수행한다.", "이건 매 순간 가장 좋아 보이는 선택을 하는 방식이야."),
+    ("이 자료구조는 먼저 입력된 요소가 먼저 출력되는 특징을 가진다.", "이건 먼저 넣은 것부터 차례대로 꺼내는 구조야."),
+)
+FORMAL_CLUE_ENDING = re.compile(
+    r"""(?:[가-힣](?:다|요|함|됨|임)|있음|없음|같음|시오|습니까|하오)(?=["'”’)]*\s*(?:[.!?。！？…]|$))"""
 )
 
 
-def casual_line(text):
-    return POLITE_ENDING.sub(lambda match: CASUAL_ENDINGS[match[1]] + match[2], text)
+def clue_issue(clue, answer_pattern):
+    if not 12 <= len(clue) <= 130 or not re.search(r"[가-힣]", clue) or re.search(r"[\r\n]", clue):
+        return "한국어 반말로 짧은 설명 한 문장을 써."
+    if re.search(r"[?？]", clue):
+        return "물음표와 질문 도입을 빼고 배정받은 사실부터 한 문장으로 말해."
+    if re.search(r"(?:^|\s)[-~–—]\s*[가-힣]", clue):
+        return "말투 예시의 어미 표기를 문장 뒤에 붙이지 말고, 온전한 반말 한 문장으로만 말해."
+    if any(clue.rstrip(".!。") == sample.rstrip(".!。") for _, sample in CLUE_TONE_EXAMPLES):
+        return "말투 예시를 복사했어. 해당 NPC의 PDF 근거를 토대로 다른 문장을 써."
+    if answer_pattern.search(clue) or re.search(r"제시어|라이어|\[개념명\]", clue):
+        return "배정받은 개념의 핵심 특징만 말하고, 개념명·번역명·역할은 말하지 마."
+    if FORMAL_CLUE_ENDING.search(clue):
+        return "문어체나 존댓말 문장을 친구에게 직접 말하듯 자연스러운 반말로 다시 써."
+    return None
 
 
-def check_draft(draft, answer_pattern):
+def find_clue_issues(lines, answer_pattern):
+    issues = {}
+    ending_counts = {}
+    for number, clue in enumerate(lines, start=1):
+        issue = clue_issue(clue, answer_pattern)
+        if issue:
+            issues[number] = issue
+            continue
+        last_word = clue.rstrip(".!。！…”’").rsplit(maxsplit=1)[-1]
+        count = ending_counts.get(last_word, 0) + 1
+        ending_counts[last_word] = count
+        if count > 4:
+            issues[number] = (
+                f"다른 NPC 다수가 '{last_word}'로 끝냈어. 이 번호에는 '{last_word}'를 쓰지 마. "
+                "같은 사실을 '-지', '-거든', '-라고 보면 돼'처럼 문맥에 맞는 다른 반말 문장으로 풀어."
+            )
+    return issues
+
+
+def check_draft(draft):
     clues = draft.get("clues")
     if not isinstance(clues, list) or len(clues) != len(NAMES):
         raise ValueError("Expected six ordered clues")
-    lines = []
-    for index, clue in enumerate(clues, start=1):
-        if not isinstance(clue, str):
-            raise ValueError("Expected a text clue")
-        clue = casual_line(answer_pattern.sub("이 개념", clue.strip().strip('“”"')))
-        clue = re.sub(r"이 개념\s*\(이 개념\)", "이 개념", clue)
-        if not 12 <= len(clue) <= 130 or re.search(
-            r"[?？\r\n]|(?:습니다|습니까|세요|해요|예요|네요|나요|까요)[.!。]?$|(?:제시어|라이어)(?:는|가|야|입니다)",
-            clue
-        ):
-            raise ValueError(f"Invalid clue length or speaking style: {index}")
-        lines.append(clue)
+    if any(not isinstance(clue, str) for clue in clues):
+        raise ValueError("Expected text clues")
+    lines = [clue.strip().strip('“”"').strip() for clue in clues]
     comparison = {key: draft.get(key) for key in COMPARISON_KEYS}
     if any(not isinstance(value, str) or not 8 <= len(value.strip()) <= 180 for value in comparison.values()):
         raise ValueError("Invalid comparison")
@@ -243,72 +273,134 @@ def check_draft(draft, answer_pattern):
 
 
 def prepare_dialogue(config, concept, liar_concept, source_a, source_b, liar, answer_pattern, common_facts):
-    assignments = "\n".join(
-        f"{index + 1}. {name} (B, 자료 1번), {PERSONAS[index]}" if index == liar
-        else f"{index + 1}. {name} (A, 자료 {(index - (index > liar)) % common_facts + 1}번), {PERSONAS[index]}"
-        for index, name in enumerate(NAMES)
+    common_sources = source_a.splitlines()[:common_facts]
+    liar_source = source_b.splitlines()[0]
+    assigned_facts = [
+        (liar_concept, liar_source) if index == liar
+        else (concept, common_sources[(index - (index > liar)) % len(common_sources)])
+        for index in range(len(NAMES))
+    ]
+    assignments = [
+        f"{number}. {name} | 이 번호의 개념: {topic} | PDF 근거: {fact}"
+        for number, (name, (topic, fact)) in enumerate(zip(NAMES, assigned_facts), start=1)
+    ]
+    draft_assignments = "\n".join(
+        f"{number}. {name} | 이 번호의 개념: {topic} | PDF 근거: "
+        f"{answer_pattern.sub('[개념명]', fact)} | 말하는 성격: {persona}"
+        for number, (name, persona, (topic, fact)) in enumerate(zip(NAMES, PERSONAS, assigned_facts), start=1)
     )
-    context = f"""A: {concept}
-[자료 A]
+    tone_examples = "\n".join(
+        f'잘못된 예시: "{formal}"\n올바른 예시: "{casual}"' for formal, casual in CLUE_TONE_EXAMPLES
+    )
+    context = f"""[두 개념의 PDF 근거]
+{concept}:
 {source_a}
-B: {liar_concept}
-[자료 B]
-{source_b}
-[발언 순서와 배정]
-{assignments}"""
-    prompt = f"""{context}
-각 참가자는 자기 배정 개념을 정확히 설명합니다. 자료를 우선하고 확실한 특징만 말하세요.
-각자 배정된 자료 번호의 구체적인 사실을 중심으로 설명하세요. 같은 개념을 받은 사람끼리 내용이 겹치면 다른 특징을 고르세요.
-각 대사는 자료 속 사실을 담은 한국어 문장(20~65자) 하나입니다. 종결어미는 친구끼리 쓰는 반말(-해, -야, -지, -거든)로 씁니다.
-대사에 '요', '습니다', 질문, 개념명, 번역명, 역할 공개를 쓰지 마세요. 다른 배정 개념과 비교하는 내용은 해설에만 씁니다.
-두 개념의 핵심 설명과 주요 차이도 한 문장씩 씁니다. 비교에는 개념명을 써도 됩니다.
-JSON 키: clues(번호 순서로 작성한 실제 설명 6개의 배열), common_explanation(A에 대한 설명), liar_explanation(B에 대한 설명), difference(차이점)."""
-    feedback = ""
+{liar_concept}:
+{source_b}"""
+    draft_context = f"""[두 개념의 PDF 근거]
+{concept}:
+{answer_pattern.sub('[개념명]', source_a)}
+{liar_concept}:
+{answer_pattern.sub('[개념명]', source_b)}"""
+    schema = (
+        "JSON 키: clues(대사 1~6의 문자열 배열), common_explanation(첫 번째 개념 설명), "
+        "liar_explanation(두 번째 개념 설명), difference(차이점)."
+    )
+    prompt = f"""같은 수업을 듣는 대학생 친구들과 토론하고 있어. 옆 친구에게 배정받은 개념의 특징을 한마디로 들려줘.
+교과서 어미(-이다, -한다, -된다, -것이다, -함)와 존댓말(-입니다, -습니다, -세요, -요)은 쓰지 마.
+문맥에 맞는 반말(-이야, -거야, -지, -잖아, -거든, -라고 보면 돼, -인 셈이지)로 말해.
+모든 대사를 같은 문장 틀로 시작하거나 끝내지 마. 어미 예시의 기호나 조각을 발언 뒤에 붙이지 마. 각자의 성격을 살리되 과장하지 마.
+[말투 예시 — 이 사실은 게임 자료가 아니야]
+{tone_examples}
+{draft_context}
+[대사 1~6의 배정과 출발점]
+{draft_assignments}
+번호는 clues 배열의 순서야. 첫 번째부터 여섯 번째까지 한 명당 한 문장, 정확히 6개를 작성해. 다수와 다른 개념을 받은 번호까지 빠짐없이 포함해. 각 번호에 적힌 PDF 근거에서 그 번호의 개념에 해당하는 사실 하나를 먼저 골라. 다른 번호의 개념이나 예시의 사실을 대신 설명하지 마.
+그 사실을 친구에게 들려주는 20~65자의 한국어 한 문장으로 바꿔. 개념의 이름·번역명·역할은 말하지 마. PDF에 보이는 [개념명]은 발언에 쓰지 말고 그 자리를 생략하거나 '이거', '이 방식'으로 풀어.
+자료가 충분하면 실제 PDF의 다른 특징을 골라. 근거가 겹치면 같은 사실을 다른 말로 풀어도 돼. 차이를 만들려고 자료에 없는 과정이나 결과를 덧붙이지 마.
+질문이나 다른 사람에게 설명을 요구하는 말, 두 개념의 비교는 대사에 넣지 마.
+해설에서만 두 개념의 핵심 설명과 주요 차이를 각각 한 문장으로 써. 개념명은 써도 되지만 PDF가 명시한 조건과 범위는 빼지 마.
+{schema}"""
+    generation_prompt = prompt
     accepted = {}
     accepted_comparison = None
     for attempt in range(2):
         try:
-            draft = llm_json(config, prompt + feedback, temperature=0.45, max_tokens=760, timeout=78)
+            draft = llm_json(config, generation_prompt, temperature=0.45, max_tokens=760, timeout=78)
             draft_clues = draft.get("clues")
             if accepted and isinstance(draft_clues, list) and len(draft_clues) == len(NAMES):
                 for index, clue in accepted.items():
                     draft_clues[index] = clue
             if accepted_comparison:
                 draft.update(accepted_comparison)
-            lines, comparison = check_draft(draft, answer_pattern)
+            lines, comparison = check_draft(draft)
+            local_issues = find_clue_issues(lines, answer_pattern)
+            review_lines = "\n".join(
+                f"{assignment}\n실제 발언: {json.dumps(line, ensure_ascii=False)}"
+                for assignment, line in zip(assignments, lines)
+            )
             verdict = llm_json(
                 config,
                 f"""{context}
-[검토할 대사와 해설]
-{json.dumps({"clues": lines, **comparison}, ensure_ascii=False)}
-번호별 배정 개념을 확인하세요. 자료를 최우선으로 하며, 확실한 일반 지식으로 보충한 올바른 특징도 허용합니다.
-오류, 다른 개념 설명, 의미 반복, 역할이나 이름 공개, 존댓말이 있는 대사의 번호만 rejected에 넣으세요.
-두 핵심 개념과 실제 차이가 모두 정확하고 두 개념을 구별할 수 있으면 comparison_ok는 true입니다.
-JSON만 출력하세요. {{"rejected":[],"comparison_ok":true}}""",
+[번호별 검토]
+{review_lines}
+[두 개념의 해설]
+{json.dumps(comparison, ensure_ascii=False)}
+한 NPC만 나머지 다섯 명과 다른 개념을 배정받는 것이 정상이다. 다른 NPC들과 다른 개념을 말했다는 이유만으로 거절하지 마.
+각 번호의 실제 발언에 구체적인 사실이 있는지, 그 번호의 개념을 정확히 설명하는지 하나씩 대조해.
+다른 번호에 배정된 개념을 설명하거나 PDF 근거와 충돌하면 그 번호를 rejected에 넣어. PDF를 우선하고 확실히 맞는 일반 지식만 허용해.
+한 문장에 맞는 사실과 틀린 결과가 함께 있으면 번호 전체를 rejected에 넣어. 원인과 결과, 앞뒤 순서, 유지와 변화가 뒤집히지 않았는지 확인해.
+두 개념 어디에나 들어맞는 모호한 설명, 같은 문장 반복, 이름·번역명·역할 공개, 질문이나 다른 참가자에게 설명을 요구하는 대사도 재작성 대상이야.
+대학생 친구가 입으로 말하는 자연스러운 반말이어야 해. 문어체(-이다, -한다, -된다, -것이다, -함), 존댓말, 딱딱한 낭독체를 찾아 해당 번호를 rejected에 넣어.
+해설의 두 개념과 차이가 모두 정확하면 comparison_ok를 true로 설정해.
+JSON 키는 rejected(재작성할 번호의 정수 배열)와 comparison_ok(참/거짓)야. 각 번호마다 위 기준을 대조해서 결과를 직접 채워.""",
                 temperature=0, max_tokens=120, timeout=30
             )
             rejected = verdict.get("rejected")
-            if rejected == [] and verdict.get("comparison_ok") is True:
-                return [
-                    {"speaker": index, "round": 1, "text": text} for index, text in enumerate(lines)
-                ], comparison
             valid_numbers = isinstance(rejected, list) and all(
                 type(index) is int and 1 <= index <= len(NAMES) for index in rejected
             )
-            rejected = rejected if valid_numbers else list(range(1, len(NAMES) + 1))
-            print(f"[LiarGame] draft {attempt + 1}: rejected={rejected}, comparison_ok={verdict.get('comparison_ok') is True}", flush=True)
+            review_rejected = set(rejected) if valid_numbers else set(range(1, len(NAMES) + 1))
+            rejected = sorted(review_rejected | local_issues.keys())
+            comparison_ok = verdict.get("comparison_ok") is True
+            if not rejected and comparison_ok:
+                return [
+                    {"speaker": index, "round": 1, "text": text} for index, text in enumerate(lines)
+                ], comparison
+            print(f"[LiarGame] draft {attempt + 1}: rejected={rejected}, comparison_ok={comparison_ok}", flush=True)
             if valid_numbers:
                 accepted = {index: clue for index, clue in enumerate(lines) if index + 1 not in rejected}
-            if verdict.get("comparison_ok") is True:
+            if comparison_ok:
                 accepted_comparison = comparison
-            feedback = (
-                f"\n재작성할 대사 번호: {rejected}. "
-                "각 번호의 자료에서 정확한 사실 한 개를 고르세요. "
-                f"이미 통과한 대사: {json.dumps(accepted, ensure_ascii=False)}. "
-                "통과한 대사와 겹치지 않게 JSON 전체를 반환하세요."
+            revisions = {}
+            for number in rejected:
+                fact = answer_pattern.sub("[개념명]", assigned_facts[number - 1][1])
+                issue = local_issues.get(number, "검토를 통과하지 못했어. 배정 PDF 근거에서 사실을 다시 골라.")
+                revision = {"배정 PDF 근거": fact, "지적": issue}
+                line = lines[number - 1]
+                if number not in review_rejected and not re.search(r"[?？]", line):
+                    revision["참고할 문장"] = answer_pattern.sub("[개념명]", line)
+                revisions[number] = revision
+            approved = [index + 1 for index in accepted]
+            comparison_task = (
+                "해설은 검증됐으니 각 해설 키의 값은 빈 문자열로 둬."
+                if comparison_ok else f"{draft_context}\n두 개념의 해설과 차이도 PDF에 맞게 고쳐."
+            )
+            generation_prompt = (
+                f"재작성할 대사 번호: {rejected}. "
+                f"검토 의견: {json.dumps(revisions, ensure_ascii=False)}. "
+                "검토한 원문을 그대로 돌려주지 마. 배정 PDF의 사실을 근거로 "
+                "개념명·역할·질문 없이 친구에게 말하는 자연스러운 반말 한 문장으로 새로 써. "
+                "사실이 맞았으면 그 의미를 유지하고, 틀렸으면 PDF에 맞게 바로잡아. "
+                f"clues는 여섯 칸으로 유지해. 다시 쓸 번호만 채우고, 통과한 번호 {approved}에는 빈 문자열을 넣어. "
+                f"{comparison_task}\n{schema}"
             )
         except ValueError as exc:
-            feedback = "\n지정된 JSON 형식으로 자연스러운 반말 대사 여섯 개와 해설을 다시 써 주세요."
+            generation_prompt = prompt + (
+                "\n직전 응답의 형식이 맞지 않았어. clues를 1번부터 6번까지 정확히 여섯 칸으로 채워. "
+                "다른 개념을 배정받은 NPC와 마지막 번호도 포함했는지 배열 길이를 확인해. "
+                "세 가지 해설 필드도 빠짐없이 반환해."
+            )
             print(f"[LiarGame] draft {attempt + 1}: {exc}", flush=True)
     raise HTTPException(502, "여섯 발언과 개념 해설을 검증하지 못했어요. PDF에 근거가 충분한 두 제시어로 다시 시도해 주세요.")
 

@@ -1,6 +1,7 @@
 """Contract checks for PR #84 using synthetic PDFs and controlled model outputs."""
 import io
 import os
+import re
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -155,6 +156,122 @@ class UnityApiChecks(unittest.TestCase):
         self.assertFalse(service.SESSIONS[token].preparing)
         with patch.object(service, "prepare_dialogue", return_value=generated_round()):
             self.assertEqual(self.client.post("/api/start", json=body).status_code, 200)
+
+    def test_clue_tone_checks_sentence_endings_without_rewriting(self):
+        pattern = re.compile(r"Stack|Queue", re.IGNORECASE)
+        for line in (
+            "이건 먼저 넣은 것부터 차례대로 꺼내는 구조야.",
+            "마지막에 넣은 것을 먼저 꺼내. -지",
+            "왜 그런 거야? 마지막에 넣은 것부터 먼저 꺼내거든.",
+            "최근에 저장한 값을 가장 먼저 꺼낸다.",
+            "최근에 들어온 항목이 먼저 나가는 구조이다.",
+            "값을 꺼내면 가장 가까운 항목부터 처리된다",
+            "빠른 검색을 위해 위치를 따로 저장하는 것이다.",
+            "사용한 위치를 따로 기억하는 구조입니다.",
+            "시간이 지나면 이전 값부터 없어져요.",
+            "최근 값을 먼저 꺼낸다. 먼저 넣은 값은 맨 밑에 있거든.",
+            "가장자리에서 값을 꺼낼 수 있음.",
+        ):
+            with self.subTest(line=line):
+                self.assertIsNotNone(service.clue_issue(line, pattern))
+        for line in (
+            "제일 늦게 넣은 것부터 차례대로 꺼내는 구조야.",
+            "새 항목은 맨 뒤로 간다고 보면 돼.",
+            "마지막으로 한 일이 맨 위에 남는 셈이지.",
+            "먼저 들어온 항목을 찾으려면 처음부터 다 확인해야 하잖아.",
+        ):
+            with self.subTest(line=line):
+                self.assertIsNone(service.clue_issue(line, pattern))
+
+    def test_overused_closing_only_flags_later_repetitions(self):
+        pattern = re.compile(r"Stack|Queue", re.IGNORECASE)
+        lines = [
+            "변경 내역을 거꾸로 살펴보는 방식이야.",
+            "열려 있는 가장 최근의 작업을 찾는 방식이야.",
+            "새 기록을 가장 위쪽에 올려놓는 방식이야.",
+            "오래된 기록보다 최근 기록을 먼저 쓰는 방식이야.",
+            "무엇을 먼저 빼야 할지 시간을 기준으로 결정하는 방식이야.",
+            "한 번에 전부 끄집어내지 않아서 편하거든.",
+        ]
+        issues = service.find_clue_issues(lines, pattern)
+        self.assertEqual(set(issues), {5})
+        self.assertIn("'방식이야'", issues[5])
+
+    def test_retries_tone_leaks_and_fact_errors_preserving_verified_lines(self):
+        session = self.upload()
+        comparison = {
+            "common_explanation": "마지막에 넣은 항목을 먼저 꺼내.",
+            "liar_explanation": "먼저 넣은 항목을 먼저 꺼내.",
+            "difference": "꺼내는 순서가 서로 반대야.",
+        }
+        first = [
+            "가장 최근에 추가한 원소부터 제거한다.",
+            "같은 끝에서 값을 넣고 꺼냅니다.",
+            "Stack은 맨 위에 새 항목을 올려 두잖아.",
+            "먼저 넣은 항목을 먼저 꺼내는 구조야.",
+            "실행 취소할 땐 최근에 한 일부터 되돌리잖아.",
+            "줄 서 있는 사람 중 먼저 온 사람이 먼저 들어가지.",
+        ]
+        retry = [
+            "가장 최근에 넣은 것부터 먼저 꺼내는 거야.",
+            "값을 넣는 쪽이랑 꺼내는 쪽이 같거든.",
+            "새 항목이 생기면 맨 위에 올려 두지.",
+            "꺼낼 때는 맨 위에 있는 것부터 빼면 돼.",
+            "",
+            "",
+        ]
+        expected = retry[:4] + first[4:]
+        misleading_comparison = {key: "다시 검토하면 내용이 달라질 해설이야." for key in comparison}
+        responses = [
+            {"clues": first, **comparison},
+            {"rejected": [4], "comparison_ok": True},
+            {"clues": retry, **misleading_comparison},
+            {"rejected": [], "comparison_ok": True},
+        ]
+        with (
+            patch.object(service.secrets, "randbelow", side_effect=[0, 5]),
+            patch.object(service, "llm_json", side_effect=responses) as model,
+        ):
+            response = self.client.post("/api/start", json={
+                "session_id": session, "first_concept": "Stack", "second_concept": "Queue",
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([line["text"] for line in response.json()["lines"]], expected)
+        self.assertEqual(service.SESSIONS[session].game.comparison, comparison)
+        self.assertEqual(model.call_count, 4)
+        generation, review, rewrite, final_review = (call.args[1] for call in model.call_args_list)
+        self.assertIn("이건 매 순간 가장 좋아 보이는 선택을 하는 방식이야.", generation)
+        self.assertIn("이건 먼저 넣은 것부터 차례대로 꺼내는 구조야.", generation)
+        self.assertIn("PDF 근거와 충돌하면", review)
+        self.assertIn("한 NPC만 나머지 다섯 명과 다른 개념을 배정받는 것이 정상", review)
+        self.assertIn("6. 민재 | 이 번호의 개념: Queue", review)
+        self.assertIn("실제 발언: ", review)
+        self.assertIn("자연스러운 반말", review)
+        self.assertIn("재작성할 대사 번호: [1, 2, 3, 4]", rewrite)
+        self.assertIn(first[0], rewrite)
+        self.assertNotIn(first[2], rewrite)
+        self.assertNotIn(first[3], rewrite)
+        self.assertIn("[개념명]은 맨 위에 새 항목을 올려 두잖아.", rewrite)
+        self.assertNotIn("말투 예시", rewrite)
+        self.assertIn(expected[0], final_review)
+
+    def test_unresolved_formal_speech_is_never_published(self):
+        session = self.upload()
+        comparison = {
+            "common_explanation": "먼저 넣은 항목을 먼저 꺼내.",
+            "liar_explanation": "나중에 넣은 항목을 먼저 꺼내.",
+            "difference": "들어온 항목을 꺼내는 순서가 달라.",
+        }
+        draft = {"clues": ["나중에 들어온 값을 먼저 반환한다."] * 6, **comparison}
+        verdict = {"rejected": [], "comparison_ok": True}
+        with patch.object(service, "llm_json", side_effect=[draft, verdict, draft, verdict]) as model:
+            response = self.client.post("/api/start", json={
+                "session_id": session, "first_concept": "Stack", "second_concept": "Queue",
+            })
+        self.assertEqual(response.status_code, 502, response.text)
+        self.assertEqual(model.call_count, 4)
+        self.assertIsNone(service.SESSIONS[session].game)
+        self.assertFalse(service.SESSIONS[session].preparing)
 
     def test_parallel_start_is_rejected_during_generation(self):
         token = self.upload()
