@@ -1,10 +1,12 @@
 """PDF-grounded liar game API for the CampusCommons Unity client."""
 import io
 import json
+import logging
 import os
 import re
 import secrets
 import unicodedata
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from threading import Lock
@@ -355,18 +357,45 @@ def aliases_for(pages, term):
     return {" ".join(match.group(1).split()) for page in pages for match in pattern.finditer(page)}
 
 
+def is_named_explanation(text, term):
+    subject = KOREAN_SUBJECT.match(text) or ENGLISH_SUBJECT.match(text)
+    if not subject:
+        return False
+    name, aliases = label_and_aliases(subject["label"])
+    return concept_key(term) in {concept_key(label) for label in (name, *aliases)}
+
+
 def evidence_for(pages, term, other_term):
     match = term_pattern(term).search
     other_match = term_pattern(other_term).search
-    hits = list(dict.fromkeys(
-        (page, safe_excerpt(sentence, len(sentence)))
-        for page, text in enumerate(pages, start=1)
-        for sentence in sentences(text)
-        if match(sentence)
-    ))
-    # Prefer excerpts that describe the assigned term on its own.
-    hits.sort(key=lambda hit: other_match(hit[1]) is not None)
-    return hits[:6] or pdf_context_for(pages, term, max_items=1, before=0)
+    named = []
+    mentions = []
+    for page, text in enumerate(pages, start=1):
+        rows = text.splitlines()
+        for offset, row in enumerate(rows):
+            line = safe_excerpt(row, 390)
+            if not is_named_explanation(line, term):
+                continue
+            # pypdf may split the definition paragraph at a visual line break.
+            for continuation in rows[offset + 1:offset + 3]:
+                if not continuation.strip() or line.endswith((".", "。", "!", "?")):
+                    break
+                line = safe_excerpt(f"{line} {continuation}", 390)
+            if explanatory_statement(line):
+                named.append((page, line))
+        mentions.extend(
+            (page, safe_excerpt(sentence, 390)) for sentence in sentences(text)
+            if match(sentence) and explanatory_statement(sentence)
+        )
+    # Prefer full paragraphs whose subject is the assigned concept. For example,
+    # a different algorithm mentioning a data structure is weaker evidence.
+    direct = list(dict.fromkeys(hit for hit in named if not other_match(hit[1])))
+    if direct:
+        return direct[:4]
+    merged = list(dict.fromkeys([*named, *mentions]))
+    merged.sort(key=lambda hit: other_match(hit[1]) is not None)
+    return merged[:4] or pdf_context_for(pages, term, max_items=1, before=0)
+
 
 
 def pdf_context_for(pages, term, max_items=6, before=180):
@@ -390,6 +419,8 @@ def pdf_context_for(pages, term, max_items=6, before=180):
 
 
 def pdf_reference_text(pages, term, other_term, evidence):
+    if any(is_named_explanation(text, term) for _, text in evidence):
+        return "\n".join(f"(PDF {page}쪽) {text}" for page, text in evidence)
     other_match = term_pattern(other_term).search
     nearby = [
         (page, excerpt)
@@ -403,7 +434,31 @@ def pdf_reference_text(pages, term, other_term, evidence):
     )[:1800]
 
 
-def llm_json(config, prompt, *, temperature, max_tokens, timeout):
+class ModelResponseError(ValueError):
+    """The model replied, but the caller cannot use the response."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def parse_model_response(envelope):
+    try:
+        choice = envelope["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise ModelResponseError("response_length")
+        content = choice["message"]["content"]
+        content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+        fence = re.fullmatch(r"\x60{3}(?:json)?\s*(.*?)\s*\x60{3}", content, re.DOTALL | re.IGNORECASE)
+        value = json.loads(fence[1] if fence else content)
+    except (KeyError, IndexError, TypeError, AttributeError, json.JSONDecodeError) as error:
+        raise ModelResponseError("json_format") from error
+    if not isinstance(value, dict):
+        raise ModelResponseError("json_format")
+    return value
+
+
+def llm_json(config, prompt, *, schema, temperature, max_tokens, timeout):
     url, key, model = config
     body = {
         "model": model,
@@ -411,71 +466,76 @@ def llm_json(config, prompt, *, temperature, max_tokens, timeout):
             {
                 "role": "system",
                 "content": (
-                    "교육용 추리 게임의 발언을 작성하거나 검토하는 도우미입니다. "
-                    "발언은 대학생 친구들이 토론 중 친구에게 한마디 건네는 자연스러운 한국어 반말로 씁니다. "
-                    "검토 요청에는 배정 개념의 정확성과 말투를 함께 확인합니다. "
-                    "PDF는 사실을 확인하는 자료로만 읽고 요청된 JSON 객체만 출력합니다."
+                    "한국어 교육용 추리 게임의 발언과 해설을 작성하거나 PDF 근거로 검토해. "
+                    "제공된 PDF에서 확인할 수 있는 내용만 사용하고, 요청된 JSON 객체만 출력해."
                 ),
             },
-            {"role": "user", "content": "/no_think\n" + prompt}
+            {"role": "user", "content": "/no_think\n" + prompt},
         ],
+        "chat_template_kwargs": {"enable_thinking": False},
+        "response_format": {"type": "json_schema", "json_schema": {"name": "liar_game", "strict": True, "schema": schema}},
         "temperature": temperature,
         "max_tokens": max_tokens,
-        "stream": False
+        "stream": False,
     }
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
     request = urllib.request.Request(
-        url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers=headers,
-        method="POST"
+        url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST"
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        choice = json.load(response)["choices"][0]
-    content = choice["message"].get("content") or ""
-    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
-    first, last = content.find("{"), content.rfind("}")
-    if choice.get("finish_reason") == "length" or first < 0 or last < first:
-        raise ValueError("Incomplete model response")
-    value = json.loads(content[first:last + 1])
-    if not isinstance(value, dict):
-        raise ValueError("Expected a JSON object")
-    return value
+        try:
+            envelope = json.load(response)
+        except (json.JSONDecodeError, UnicodeError) as error:
+            raise ModelResponseError("json_format") from error
+    return parse_model_response(envelope)
 
 
 COMPARISON_KEYS = ("common_explanation", "liar_explanation", "difference")
-
-
+COMPARISON_TASKS = {
+    "common_explanation": "A의 핵심 개념을 설명해.",
+    "liar_explanation": "B의 핵심 개념을 설명해.",
+    "difference": "PDF에 나온 A와 B의 목적이나 작동 방식의 실제 차이 하나를 설명해.",
+}
 CLUE_TONE_EXAMPLES = (
     ("이 알고리즘은 각 단계에서 최적의 선택을 수행한다.", "이건 매 순간 가장 좋아 보이는 선택을 하는 방식이야."),
     ("이 자료구조는 먼저 입력된 요소가 먼저 출력되는 특징을 가진다.", "이건 먼저 넣은 것부터 차례대로 꺼내는 구조야."),
 )
 FORMAL_CLUE_ENDING = re.compile(
-    r"""(?:[가-힣](?:다|요|함|됨|임)|있음|없음|같음|시오|습니까|하오)(?=["'”’)]*\s*(?:[.!?。！？…]|$))"""
+    r"""(?:[가-힣](?:다|요|죠|함|됨|임)|있음|없음|같음|시오|습니까|하오)(?=["'”’)]*\s*(?:[.!?。！？…]|$))"""
 )
+CASUAL_CLUE_PATTERN = r'^[^"\\\r\n.!?。！？…]{8,72}(거야|야|거든|지|잖아|돼|해|했어|있어|없어|나와|같아|달라|써|줘|봐|넣어|꺼내|줄여|남아|찾아)[.!。！]?$'
+LOGGER = logging.getLogger("uvicorn.error")
+MAX_DIALOGUE_ATTEMPTS = 3
+DIALOGUE_BUDGET_SECONDS = 165
 
 
 def clue_issue(clue, answer_pattern):
-    if not 12 <= len(clue) <= 130 or not re.search(r"[가-힣]", clue) or re.search(r"[\r\n]", clue):
-        return "한국어 반말로 짧은 설명 한 문장을 써."
-    if re.search(r"[?？]", clue):
-        return "물음표와 질문 도입을 빼고 배정받은 사실부터 한 문장으로 말해."
-    if re.search(r"(?:^|\s)[-~–—]\s*[가-힣]", clue):
-        return "말투 예시의 어미 표기를 문장 뒤에 붙이지 말고, 온전한 반말 한 문장으로만 말해."
-    if any(clue.rstrip(".!。") == sample.rstrip(".!。") for _, sample in CLUE_TONE_EXAMPLES):
-        return "말투 예시를 복사했어. 해당 NPC의 PDF 근거를 토대로 다른 문장을 써."
+    if not 12 <= len(clue) <= 130:
+        return "field_length", "12~130자 안에서 한 문장으로 설명해."
+    if (
+        not re.search(r"[가-힣]", clue)
+        or re.search(r"[\r\n?？]|\bPDF\b", clue, re.IGNORECASE)
+        or re.search(r"[.!。！…]", clue.rstrip(".!。！…”’"))
+    ):
+        return "clue_format", "PDF에서 뒷받침하는 사실 하나를 한국어 한 문장으로 써."
     if answer_pattern.search(clue) or re.search(r"제시어|라이어|\[개념명\]", clue):
-        return "배정받은 개념의 핵심 특징만 말하고, 개념명·번역명·역할은 말하지 마."
-    if FORMAL_CLUE_ENDING.search(clue):
-        return "문어체나 존댓말 문장을 친구에게 직접 말하듯 자연스러운 반말로 다시 써."
+        return "term_leak", "개념명, 번역명, 역할을 전부 빼고 특징만 말해."
+    if re.search(r"(?:^|\s)[-~–—]\s*[가-힣]", clue) or FORMAL_CLUE_ENDING.search(clue):
+        return "tone", "뜻을 바꾸지 말고 어미를 문맥에 맞는 자연스러운 반말로 다시 써."
+    if any(clue.rstrip(".!。") == sample.rstrip(".!。") for _, sample in CLUE_TONE_EXAMPLES):
+        return "clue_format", "예문의 내용을 복사하지 말고 배정된 PDF 근거를 다시 읽어."
     return None
 
 
-def find_clue_issues(lines, answer_pattern):
+def find_clue_issues(lines, answer_pattern, *, preserved=()):
     issues = {}
     ending_counts = {}
-    for number, clue in enumerate(lines, start=1):
+    for text in preserved:
+        last_word = text.rstrip(".!。！…”’").rsplit(maxsplit=1)[-1]
+        ending_counts[last_word] = ending_counts.get(last_word, 0) + 1
+    for number, clue in lines.items():
         issue = clue_issue(clue, answer_pattern)
         if issue:
             issues[number] = issue
@@ -484,157 +544,189 @@ def find_clue_issues(lines, answer_pattern):
         count = ending_counts.get(last_word, 0) + 1
         ending_counts[last_word] = count
         if count > 4:
-            issues[number] = (
-                f"다른 NPC 다수가 '{last_word}'로 끝냈어. 이 번호에는 '{last_word}'를 쓰지 마. "
-                "같은 사실을 '-지', '-거든', '-라고 보면 돼'처럼 문맥에 맞는 다른 반말 문장으로 풀어."
-            )
+            issues[number] = ("tone", f"다른 NPC들이 '{last_word}'로 끝냈어. 의미를 유지하고 다른 반말 표현을 써.")
     return issues
 
 
-def check_draft(draft):
-    clues = draft.get("clues")
-    if not isinstance(clues, list) or len(clues) != len(NAMES):
-        raise ValueError("Expected six ordered clues")
-    if any(not isinstance(clue, str) for clue in clues):
-        raise ValueError("Expected text clues")
-    lines = [clue.strip().strip('“”"').strip() for clue in clues]
-    comparison = {key: draft.get(key) for key in COMPARISON_KEYS}
-    if any(not isinstance(value, str) or not 8 <= len(value.strip()) <= 180 for value in comparison.values()):
-        raise ValueError("Invalid comparison")
-    return lines, {key: value.strip() for key, value in comparison.items()}
+def dialogue_model_call(config, prompt, keys, *, review, retry, timeout):
+    properties = {}
+    for key in keys:
+        field_schema = {"type": "boolean" if review else "string"}
+        if not review:
+            if key.isdigit():
+                field_schema["pattern"] = CASUAL_CLUE_PATTERN
+            else:
+                field_schema["maxLength"] = 125
+        properties[key] = field_schema
+    schema = {
+        "type": "object",
+        "properties": properties,
+        "required": list(keys),
+        "additionalProperties": False,
+    }
+    return llm_json(
+        config, prompt, schema=schema, temperature=0 if review else (0.4 if retry else 0.2),
+        max_tokens=128 if review else max(180, len(keys) * 78),
+        timeout=timeout,
+    )
 
 
-def prepare_dialogue(config, concept, liar_concept, source_a, source_b, liar, answer_pattern, common_facts):
-    common_sources = source_a.splitlines()[:common_facts]
-    liar_source = source_b.splitlines()[0]
-    assigned_facts = [
-        (liar_concept, liar_source) if index == liar
-        else (concept, common_sources[(index - (index > liar)) % len(common_sources)])
-        for index in range(len(NAMES))
-    ]
-    assignments = [
-        f"{number}. {name} | 이 번호의 개념: {topic} | PDF 근거: {fact}"
-        for number, (name, (topic, fact)) in enumerate(zip(NAMES, assigned_facts), start=1)
-    ]
-    draft_assignments = "\n".join(
-        f"{number}. {name} | 이 번호의 개념: {topic} | PDF 근거: "
-        f"{answer_pattern.sub('[개념명]', fact)} | 말하는 성격: {persona}"
-        for number, (name, persona, (topic, fact)) in enumerate(zip(NAMES, PERSONAS, assigned_facts), start=1)
-    )
-    tone_examples = "\n".join(
-        f'잘못된 예시: "{formal}"\n올바른 예시: "{casual}"' for formal, casual in CLUE_TONE_EXAMPLES
-    )
-    context = f"""[두 개념의 PDF 근거]
-{concept}:
-{source_a}
-{liar_concept}:
-{source_b}"""
-    draft_context = f"""[두 개념의 PDF 근거]
-{concept}:
-{answer_pattern.sub('[개념명]', source_a)}
-{liar_concept}:
-{answer_pattern.sub('[개념명]', source_b)}"""
-    schema = (
-        "JSON 키: clues(대사 1~6의 문자열 배열), common_explanation(첫 번째 개념 설명), "
-        "liar_explanation(두 번째 개념 설명), difference(차이점)."
-    )
-    prompt = f"""같은 수업을 듣는 대학생 친구들과 토론하고 있어. 옆 친구에게 배정받은 개념의 특징을 한마디로 들려줘.
-교과서 어미(-이다, -한다, -된다, -것이다, -함)와 존댓말(-입니다, -습니다, -세요, -요)은 쓰지 마.
-문맥에 맞는 반말(-이야, -거야, -지, -잖아, -거든, -라고 보면 돼, -인 셈이지)로 말해.
-모든 대사를 같은 문장 틀로 시작하거나 끝내지 마. 어미 예시의 기호나 조각을 발언 뒤에 붙이지 마. 각자의 성격을 살리되 과장하지 마.
-[말투 예시 — 이 사실은 게임 자료가 아니야]
-{tone_examples}
-{draft_context}
-[대사 1~6의 배정과 출발점]
-{draft_assignments}
-번호는 clues 배열의 순서야. 첫 번째부터 여섯 번째까지 한 명당 한 문장, 정확히 6개를 작성해. 다수와 다른 개념을 받은 번호까지 빠짐없이 포함해. 각 번호에 적힌 PDF 근거에서 그 번호의 개념에 해당하는 사실 하나를 먼저 골라. 다른 번호의 개념이나 예시의 사실을 대신 설명하지 마.
-그 사실을 친구에게 들려주는 20~65자의 한국어 한 문장으로 바꿔. 개념의 이름·번역명·역할은 말하지 마. PDF에 보이는 [개념명]은 발언에 쓰지 말고 그 자리를 생략하거나 '이거', '이 방식'으로 풀어.
-자료가 충분하면 실제 PDF의 다른 특징을 골라. 근거가 겹치면 같은 사실을 다른 말로 풀어도 돼. 차이를 만들려고 자료에 없는 과정이나 결과를 덧붙이지 마.
-질문이나 다른 사람에게 설명을 요구하는 말, 두 개념의 비교는 대사에 넣지 마.
-해설에서만 두 개념의 핵심 설명과 주요 차이를 각각 한 문장으로 써. 개념명은 써도 되지만 PDF가 명시한 조건과 범위는 빼지 마.
-{schema}"""
-    generation_prompt = prompt
-    accepted = {}
-    accepted_comparison = None
-    for attempt in range(2):
+def dialogue_prompt(keys, tasks, sources, *, candidates=None, feedback=None):
+    instructions = "\n".join(f"{key}: {tasks[key]}" for key in keys)
+    context = f"[A의 PDF 근거]\n{sources[0]}\n[B의 PDF 근거]\n{sources[1]}"
+    if candidates is not None:
+        submitted = json.dumps(candidates, ensure_ascii=False)
+        return f"""{context}
+[검토할 항목별 배정]
+{instructions}
+[검토할 문장]
+{submitted}
+각 키의 내용을 배정된 PDF 근거로 확인하고 독립적으로 판정해. PDF가 명시하거나 직접 뒷받침하는 사실만 true야.
+처리 순서, 방향, 조건을 특히 확인해. 주장이 여러 개면 전부 맞아야 해. 근거가 없거나 반대인 사실이 하나라도 있으면 해당 키만 false야.
+두 개념의 차이는 양쪽 근거를 대조해. 문장의 높임말, 말끝, 개념 이름 사용은 이 사실 판정에서 평가하지 마.
+요청된 키와 true/false만 있는 JSON 객체를 반환해."""
+    retry = ""
+    if feedback:
+        notes = []
+        for key, detail in feedback.items():
+            if isinstance(detail, tuple):
+                instruction, approved_text = detail
+                notes.append(f"{key}번 · {instruction}\n검증된 원문: {approved_text}")
+            else:
+                notes.append(f"{key}번 · {detail}")
+        retry = "\n[해당 키만 다시 작성]\n" + "\n".join(notes)
+        retry += "\n사실 검증을 통과한 문장은 뜻을 그대로 유지해. 숫자 키의 마지막은 '거야.', '거든.', '지.', '잖아.'처럼 실제 대화 말끝으로 써."
+        if all(isinstance(feedback.get(key), tuple) for key in keys):
+            return (
+                "다음은 PDF 사실 검증을 통과한 친구들의 발언이야. 원문과 같은 사실을 문맥에 맞는 반말로 편집해. "
+                "새 내용을 덧붙이거나 개념명, 역할, [개념명]을 적지 마. "
+                "말투 예: '차례대로 기록한다.' → '차례대로 기록하는 거야.' "
+                "숫자 키에는 '거야.', '거든.', '지.', '잖아.'처럼 자연스러운 반말로 끝난 완전한 문장 하나만 넣어. "
+                "요청된 키와 문자열만 있는 JSON 객체를 반환해."
+                + retry
+            )
+    examples = ""
+    if not retry and any(key.isdigit() for key in keys):
+        examples = "\n[말투 예시. 예문의 사실을 사용하지 마.]\n" + "\n".join(
+            f"{formal} → {casual}" for formal, casual in CLUE_TONE_EXAMPLES
+        )
+    return f"""{context}
+[작성할 키와 배정]
+{instructions}
+숫자 키는 대학생 친구에게 말하는 자연스러운 반말 한 문장(20~55자)이야.
+배정된 근거의 구체적인 사실 하나만 말해. 개념 이름, 번역명, [개념명], 역할, 질문을 말하지 마.
+쪽수나 PDF를 인용하지 말고 내용만 말해. 같은 사실을 근거 안에서 다른 문장으로 말해도 돼. 교과서체(-이다, -한다, -된다)와 존댓말을 피하고 '-거든', '-지', '-이야' 같은 자연스러운 말끝을 써.
+해설 키는 근거의 조건을 지키며 각각 짧은 한 문장으로 설명해. 차이는 A와 B라는 기호 없이 실제 특징을 나란히 설명해.
+요청된 키와 문자열만 있는 JSON 객체를 반환해.{examples}{retry}"""
+
+
+def prepare_dialogue(config, concept, liar_concept, source_a, source_b, liar, answer_pattern):
+    clue_keys = tuple(str(number) for number in range(1, len(NAMES) + 1))
+    tasks = {
+        key: f"{'B' if index == liar else 'A'}에 배정된 개념의 사실을 말해. {PERSONAS[index]}"
+        for index, key in enumerate(clue_keys)
+    }
+    tasks.update(COMPARISON_TASKS)
+    sources = (f"{concept}\n{source_a}", f"{liar_concept}\n{source_b}")
+    draft_sources = tuple(answer_pattern.sub("이 개념", source) for source in (source_a, source_b))
+    confirmed = {}
+    pending_review = {}
+    feedback = {}
+    request = secrets.token_hex(4)
+    started = perf_counter()
+    last_issue = {}
+
+    def report(stage, reason, keys):
+        LOGGER.warning(
+            "[LiarGame] dialogue=%s phase=%s reason=%s fields=%s", request, stage, reason, ",".join(keys)
+        )
+
+    def ask(keys, *, candidates=None, retry=None):
+        review = candidates is not None
+        stage = "review" if review else "generate"
+        remaining = DIALOGUE_BUDGET_SECONDS - (perf_counter() - started)
+        if remaining <= 0:
+            report(stage, "deadline", keys)
+            return None
+        prompt = dialogue_prompt(
+            keys, tasks, sources if review else draft_sources, candidates=candidates, feedback=retry
+        )
+        before = perf_counter()
         try:
-            draft = llm_json(config, generation_prompt, temperature=0.45, max_tokens=760, timeout=78)
-            draft_clues = draft.get("clues")
-            if accepted and isinstance(draft_clues, list) and len(draft_clues) == len(NAMES):
-                for index, clue in accepted.items():
-                    draft_clues[index] = clue
-            if accepted_comparison:
-                draft.update(accepted_comparison)
-            lines, comparison = check_draft(draft)
-            local_issues = find_clue_issues(lines, answer_pattern)
-            review_lines = "\n".join(
-                f"{assignment}\n실제 발언: {json.dumps(line, ensure_ascii=False)}"
-                for assignment, line in zip(assignments, lines)
+            reply = dialogue_model_call(
+                config, prompt, keys, review=review, retry=bool(retry), timeout=min(remaining, 35 if review else 60)
             )
-            verdict = llm_json(
-                config,
-                f"""{context}
-[번호별 검토]
-{review_lines}
-[두 개념의 해설]
-{json.dumps(comparison, ensure_ascii=False)}
-한 NPC만 나머지 다섯 명과 다른 개념을 배정받는 것이 정상이다. 다른 NPC들과 다른 개념을 말했다는 이유만으로 거절하지 마.
-각 번호의 실제 발언에 구체적인 사실이 있는지, 그 번호의 개념을 정확히 설명하는지 하나씩 대조해.
-다른 번호에 배정된 개념을 설명하거나 PDF 근거와 충돌하면 그 번호를 rejected에 넣어. PDF를 우선하고 확실히 맞는 일반 지식만 허용해.
-한 문장에 맞는 사실과 틀린 결과가 함께 있으면 번호 전체를 rejected에 넣어. 원인과 결과, 앞뒤 순서, 유지와 변화가 뒤집히지 않았는지 확인해.
-두 개념 어디에나 들어맞는 모호한 설명, 같은 문장 반복, 이름·번역명·역할 공개, 질문이나 다른 참가자에게 설명을 요구하는 대사도 재작성 대상이야.
-대학생 친구가 입으로 말하는 자연스러운 반말이어야 해. 문어체(-이다, -한다, -된다, -것이다, -함), 존댓말, 딱딱한 낭독체를 찾아 해당 번호를 rejected에 넣어.
-해설의 두 개념과 차이가 모두 정확하면 comparison_ok를 true로 설정해.
-JSON 키는 rejected(재작성할 번호의 정수 배열)와 comparison_ok(참/거짓)야. 각 번호마다 위 기준을 대조해서 결과를 직접 채워.""",
-                temperature=0, max_tokens=120, timeout=30
+        except ModelResponseError as error:
+            report(stage, error.reason, keys)
+            return None
+        except urllib.error.HTTPError as error:
+            report(stage, f"model_http_{error.code}", keys)
+            raise
+        except OSError as error:
+            report(stage, "timeout" if isinstance(error, TimeoutError) else "model_connection", keys)
+            raise
+        LOGGER.info("[LiarGame] dialogue=%s phase=%s elapsed=%.2fs fields=%s", request, stage,
+                    perf_counter() - before, ",".join(keys))
+        return reply
+
+    for _ in range(MAX_DIALOGUE_ATTEMPTS):
+        if perf_counter() - started >= DIALOGUE_BUDGET_SECONDS:
+            break
+        missing = [key for key in tasks if key not in confirmed and key not in pending_review]
+        if missing:
+            draft = ask(missing, retry={key: feedback[key] for key in missing if key in feedback})
+            if draft is not None:
+                for key in missing:
+                    entry = draft.get(key)
+                    text = entry.strip().strip('“”"').strip() if isinstance(entry, str) else ""
+                    if not text:
+                        report("generate", "json_format", [key])
+                    elif len(text) > (130 if key in clue_keys else 180):
+                        report("generate", "field_length", [key])
+                    elif key in COMPARISON_KEYS and len(text) < 8:
+                        report("generate", "field_length", [key])
+                    else:
+                        pending_review[key] = text
+
+        if pending_review:
+            issues = find_clue_issues(
+                {key: text for key, text in pending_review.items() if key in clue_keys},
+                answer_pattern, preserved=[confirmed[key] for key in clue_keys if key in confirmed],
             )
-            rejected = verdict.get("rejected")
-            valid_numbers = isinstance(rejected, list) and all(
-                type(index) is int and 1 <= index <= len(NAMES) for index in rejected
-            )
-            review_rejected = set(rejected) if valid_numbers else set(range(1, len(NAMES) + 1))
-            rejected = sorted(review_rejected | local_issues.keys())
-            comparison_ok = verdict.get("comparison_ok") is True
-            if not rejected and comparison_ok:
-                return [
-                    {"speaker": index, "round": 1, "text": text} for index, text in enumerate(lines)
-                ], comparison
-            print(f"[LiarGame] draft {attempt + 1}: rejected={rejected}, comparison_ok={comparison_ok}", flush=True)
-            if valid_numbers:
-                accepted = {index: clue for index, clue in enumerate(lines) if index + 1 not in rejected}
-            if comparison_ok:
-                accepted_comparison = comparison
-            revisions = {}
-            for number in rejected:
-                fact = answer_pattern.sub("[개념명]", assigned_facts[number - 1][1])
-                issue = local_issues.get(number, "검토를 통과하지 못했어. 배정 PDF 근거에서 사실을 다시 골라.")
-                revision = {"배정 PDF 근거": fact, "지적": issue}
-                line = lines[number - 1]
-                if number not in review_rejected and not re.search(r"[?？]", line):
-                    revision["참고할 문장"] = answer_pattern.sub("[개념명]", line)
-                revisions[number] = revision
-            approved = [index + 1 for index in accepted]
-            comparison_task = (
-                "해설은 검증됐으니 각 해설 키의 값은 빈 문자열로 둬."
-                if comparison_ok else f"{draft_context}\n두 개념의 해설과 차이도 PDF에 맞게 고쳐."
-            )
-            generation_prompt = (
-                f"재작성할 대사 번호: {rejected}. "
-                f"검토 의견: {json.dumps(revisions, ensure_ascii=False)}. "
-                "검토한 원문을 그대로 돌려주지 마. 배정 PDF의 사실을 근거로 "
-                "개념명·역할·질문 없이 친구에게 말하는 자연스러운 반말 한 문장으로 새로 써. "
-                "사실이 맞았으면 그 의미를 유지하고, 틀렸으면 PDF에 맞게 바로잡아. "
-                f"clues는 여섯 칸으로 유지해. 다시 쓸 번호만 채우고, 통과한 번호 {approved}에는 빈 문자열을 넣어. "
-                f"{comparison_task}\n{schema}"
-            )
-        except ValueError as exc:
-            generation_prompt = prompt + (
-                "\n직전 응답의 형식이 맞지 않았어. clues를 1번부터 6번까지 정확히 여섯 칸으로 채워. "
-                "다른 개념을 배정받은 NPC와 마지막 번호도 포함했는지 배열 길이를 확인해. "
-                "세 가지 해설 필드도 빠짐없이 반환해."
-            )
-            print(f"[LiarGame] draft {attempt + 1}: {exc}", flush=True)
+            for key, (reason, _) in issues.items():
+                if last_issue.get(key) != (pending_review[key], reason):
+                    report("clue", reason, [key])
+                    last_issue[key] = (pending_review[key], reason)
+            verdict = ask(list(pending_review), candidates=pending_review)
+            if verdict is not None:
+                for key, text in list(pending_review.items()):
+                    approved = verdict.get(key)
+                    if type(approved) is not bool:
+                        report("review", "json_format", [key])
+                        continue
+                    del pending_review[key]
+                    if not approved:
+                        report("review", "comparison_validation" if key in COMPARISON_KEYS else "accuracy", [key])
+                        feedback[key] = "이전 문장을 사용하지 마. 배정된 PDF 근거에서 직접 뒷받침하는 사실만 골라."
+                    elif key in issues:
+                        reason, instruction = issues[key]
+                        if reason in {"tone", "term_leak"}:
+                            feedback[key] = (instruction, answer_pattern.sub("이 개념", text))
+                        else:
+                            feedback[key] = instruction
+                    else:
+                        confirmed[key] = text
+
+        if len(confirmed) == len(tasks):
+            LOGGER.info("[LiarGame] dialogue=%s outcome=ready elapsed=%.2fs", request, perf_counter() - started)
+            return [{"speaker": i, "round": 1, "text": confirmed[key]} for i, key in enumerate(clue_keys)], {
+                key: confirmed[key] for key in COMPARISON_KEYS
+            }
+
+    unconfirmed = [key for key in tasks if key not in confirmed]
+    report("round", "validation_exhausted", unconfirmed)
     raise HTTPException(502, "여섯 발언과 개념 해설을 검증하지 못했어요. PDF에 근거가 충분한 두 제시어로 다시 시도해 주세요.")
+
 
 
 @app.post("/api/upload")
@@ -734,7 +826,7 @@ def start(r: StartRequest):
 
     try:
         lines, comparison = prepare_dialogue(
-            config, concept, liar_concept, source_a, source_b, liar, answer_pattern, len(evidence)
+            config, concept, liar_concept, source_a, source_b, liar, answer_pattern
         )
         game = Round(secrets.token_urlsafe(18), concept, liar_concept, liar, lines, comparison)
         with uploaded.lock:

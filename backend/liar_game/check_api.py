@@ -50,6 +50,26 @@ def generated_round():
     }
 
 
+def sample_comparison():
+    return {
+        "common_explanation": "마지막에 넣은 항목을 먼저 꺼내.",
+        "liar_explanation": "먼저 넣은 항목을 먼저 꺼내.",
+        "difference": "꺼내는 순서가 서로 반대야.",
+    }
+
+
+def sample_clues():
+    return dict(zip(map(str, range(1, 7)), [
+        "가장 최근에 넣은 것부터 먼저 꺼내는 거야.",
+        "값을 넣는 쪽이랑 꺼내는 쪽이 같거든.",
+        "새 항목이 생기면 맨 위에 올려 두지.",
+        "꺼낼 때는 맨 위에 있는 것부터 빼면 돼.",
+        "실행 취소할 땐 최근에 한 일부터 되돌리잖아.",
+        "줄 서 있는 사람 중 먼저 온 사람이 먼저 들어가지.",
+    ]))
+
+
+
 class UnityApiChecks(unittest.TestCase):
     def setUp(self):
         service.SESSIONS.clear()
@@ -232,10 +252,10 @@ class UnityApiChecks(unittest.TestCase):
     def test_model_failure_does_not_publish_unverified_speech(self):
         token = self.upload()
         body = {"session_id": token, "first_concept": "Stack", "second_concept": "Queue"}
-        with patch.object(service, "llm_json", side_effect=ValueError("incomplete model response")) as model:
+        with patch.object(service, "llm_json", side_effect=service.ModelResponseError("json_format")) as model:
             failed = self.client.post("/api/start", json=body)
             self.assertEqual(failed.status_code, 502)
-            self.assertEqual(model.call_count, 2)
+            self.assertEqual(model.call_count, 3)
         self.assertIsNone(service.SESSIONS[token].game)
         self.assertFalse(service.SESSIONS[token].preparing)
         with patch.object(service, "prepare_dialogue", return_value=generated_round()):
@@ -277,44 +297,32 @@ class UnityApiChecks(unittest.TestCase):
             "무엇을 먼저 빼야 할지 시간을 기준으로 결정하는 방식이야.",
             "한 번에 전부 끄집어내지 않아서 편하거든.",
         ]
-        issues = service.find_clue_issues(lines, pattern)
+        issues = service.find_clue_issues(dict(enumerate(lines, start=1)), pattern)
         self.assertEqual(set(issues), {5})
-        self.assertIn("'방식이야'", issues[5])
+        self.assertIn("'방식이야'", issues[5][1])
 
     def test_retries_tone_leaks_and_fact_errors_preserving_verified_lines(self):
         session = self.upload()
-        comparison = {
-            "common_explanation": "마지막에 넣은 항목을 먼저 꺼내.",
-            "liar_explanation": "먼저 넣은 항목을 먼저 꺼내.",
-            "difference": "꺼내는 순서가 서로 반대야.",
+        comparison = sample_comparison()
+        first = sample_clues() | {
+            "1": "가장 최근에 추가한 원소부터 제거한다.",
+            "2": "같은 끝에서 값을 넣고 꺼냅니다.",
+            "3": "Stack은 맨 위에 새 항목을 올려 두잖아.",
+            "4": "먼저 넣은 항목을 먼저 꺼내는 구조야.",
         }
-        first = [
-            "가장 최근에 추가한 원소부터 제거한다.",
-            "같은 끝에서 값을 넣고 꺼냅니다.",
-            "Stack은 맨 위에 새 항목을 올려 두잖아.",
-            "먼저 넣은 항목을 먼저 꺼내는 구조야.",
-            "실행 취소할 땐 최근에 한 일부터 되돌리잖아.",
-            "줄 서 있는 사람 중 먼저 온 사람이 먼저 들어가지.",
-        ]
-        retry = [
-            "가장 최근에 넣은 것부터 먼저 꺼내는 거야.",
-            "값을 넣는 쪽이랑 꺼내는 쪽이 같거든.",
-            "새 항목이 생기면 맨 위에 올려 두지.",
-            "꺼낼 때는 맨 위에 있는 것부터 빼면 돼.",
-            "",
-            "",
-        ]
-        expected = retry[:4] + first[4:]
-        misleading_comparison = {key: "다시 검토하면 내용이 달라질 해설이야." for key in comparison}
-        responses = [
-            {"clues": first, **comparison},
-            {"rejected": [4], "comparison_ok": True},
-            {"clues": retry, **misleading_comparison},
-            {"rejected": [], "comparison_ok": True},
-        ]
+        retry = {
+            "1": "가장 최근에 넣은 것부터 먼저 꺼내는 거야.",
+            "2": "값을 넣는 쪽이랑 꺼내는 쪽이 같거든.",
+            "3": "새 항목이 생기면 맨 위에 올려 두지.",
+            "4": "꺼낼 때는 맨 위에 있는 것부터 빼면 돼.",
+        }
+        expected = list((first | retry).values())
+        responses = [first | comparison, dict.fromkeys(first | comparison, True) | {"4": False},
+                     retry, dict.fromkeys(retry, True)]
         with (
             patch.object(service.secrets, "randbelow", side_effect=[0, 5]),
             patch.object(service, "llm_json", side_effect=responses) as model,
+            self.assertLogs("uvicorn.error", level="INFO") as logs,
         ):
             response = self.client.post("/api/start", json={
                 "session_id": session, "first_concept": "Stack", "second_concept": "Queue",
@@ -323,39 +331,130 @@ class UnityApiChecks(unittest.TestCase):
         self.assertEqual([line["text"] for line in response.json()["lines"]], expected)
         self.assertEqual(service.SESSIONS[session].game.comparison, comparison)
         self.assertEqual(model.call_count, 4)
-        generation, review, rewrite, final_review = (call.args[1] for call in model.call_args_list)
-        self.assertIn("이건 매 순간 가장 좋아 보이는 선택을 하는 방식이야.", generation)
-        self.assertIn("이건 먼저 넣은 것부터 차례대로 꺼내는 구조야.", generation)
-        self.assertIn("PDF 근거와 충돌하면", review)
-        self.assertIn("한 NPC만 나머지 다섯 명과 다른 개념을 배정받는 것이 정상", review)
-        self.assertIn("6. 민재 | 이 번호의 개념: Queue", review)
-        self.assertIn("실제 발언: ", review)
-        self.assertIn("자연스러운 반말", review)
-        self.assertIn("재작성할 대사 번호: [1, 2, 3, 4]", rewrite)
-        self.assertIn(first[0], rewrite)
-        self.assertNotIn(first[2], rewrite)
-        self.assertNotIn(first[3], rewrite)
-        self.assertIn("[개념명]은 맨 위에 새 항목을 올려 두잖아.", rewrite)
-        self.assertNotIn("말투 예시", rewrite)
-        self.assertIn(expected[0], final_review)
+        generation, review, rewrite, final_review = model.call_args_list
+        self.assertIn("이건 매 순간 가장 좋아 보이는 선택을 하는 방식이야.", generation.args[1])
+        self.assertIn("이건 먼저 넣은 것부터 차례대로 꺼내는 구조야.", generation.args[1])
+        self.assertNotRegex(generation.args[1], r"Stack|Queue")
+        self.assertIn("Queue", review.args[1])
+        clue_schema = generation.kwargs["schema"]["properties"]["1"]
+        self.assertRegex("먼저 넣은 걸 먼저 꺼내는 구조야.", clue_schema["pattern"])
+        self.assertNotRegex("먼저 넣은 걸 먼저 꺼내는 구조입니다.", clue_schema["pattern"])
+        self.assertIsNotNone(service.clue_issue("들어온 값을 먼저 꺼내는 구조이죠.", re.compile("Queue")))
+        self.assertIn("말끝, 개념 이름 사용은 이 사실 판정에서 평가하지 마", review.args[1])
+        self.assertIn(first["1"], rewrite.args[1])
+        self.assertNotIn(first["3"], rewrite.args[1])
+        self.assertNotIn(first["4"], rewrite.args[1])
+        self.assertIn("이 개념은 맨 위에 새 항목을 올려 두잖아.", rewrite.args[1])
+        self.assertIn(expected[0], final_review.args[1])
+        for call in (rewrite, final_review):
+            self.assertEqual(call.kwargs["schema"]["required"], ["1", "2", "3", "4"])
+        for reason in ("tone", "term_leak", "accuracy"):
+            self.assertTrue(any(f"reason={reason} " in message for message in logs.output))
+
+    def test_conflicting_multi_sentence_clue_is_not_reused_even_if_model_approves_it(self):
+        malformed = "먼저 넣은 데이터부터 꺼내는 구조야. 처음에 넣은 데이터가 마지막에 나가."
+        draft = sample_clues() | sample_comparison() | {"6": malformed}
+        replacement = {"6": sample_clues()["6"]}
+        with patch.object(service, "llm_json", side_effect=[
+            draft, dict.fromkeys(draft, True), replacement, {"6": True},
+        ]) as model:
+            session = self.upload()
+            result = self.client.post("/api/start", json={
+                "session_id": session, "first_concept": "Stack", "second_concept": "Queue",
+            })
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["lines"][5]["text"], replacement["6"])
+        self.assertNotIn(malformed, model.call_args_list[2].args[1])
+        pattern = model.call_args_list[0].kwargs["schema"]["properties"]["6"]["pattern"]
+        self.assertNotRegex(malformed, pattern)
+
+    def test_retries_only_comparison_and_keeps_confirmed_speech(self):
+        draft = sample_clues() | sample_comparison()
+        review = dict.fromkeys(draft, True) | {"difference": False}
+        different = {"difference": "마지막에 넣은 쪽과 먼저 넣은 쪽 중 무엇을 꺼내는지가 달라."}
+        with (
+            patch.object(service.secrets, "randbelow", side_effect=[0, 5]),
+            patch.object(service, "llm_json", side_effect=[draft, review, different, {"difference": True}]) as model,
+            self.assertLogs("uvicorn.error", level="INFO") as logs,
+        ):
+            session = self.upload()
+            response = self.client.post("/api/start", json={
+                "session_id": session, "first_concept": "Stack", "second_concept": "Queue",
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([line["text"] for line in response.json()["lines"]], list(sample_clues().values()))
+        self.assertEqual(service.SESSIONS[session].game.comparison, sample_comparison() | different)
+        for call in model.call_args_list[2:]:
+            self.assertEqual(call.kwargs["schema"]["required"], ["difference"])
+        self.assertTrue(any("reason=comparison_validation fields=difference" in message for message in logs.output))
+
+    def test_retries_malformed_review_without_regenerating_any_clues(self):
+        draft = sample_clues() | sample_comparison()
+        verdict = dict.fromkeys(draft, True)
+        with (
+            patch.object(service, "llm_json", side_effect=[
+                draft, service.ModelResponseError("response_length"), verdict | {"2": "true"}, {"2": True},
+            ]) as model,
+            self.assertLogs("uvicorn.error", level="INFO") as logs,
+        ):
+            session = self.upload()
+            response = self.client.post("/api/start", json={
+                "session_id": session, "first_concept": "Stack", "second_concept": "Queue",
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(model.call_count, 4)
+        for call in model.call_args_list[1:]:
+            self.assertEqual(call.kwargs["schema"]["properties"]["2"]["type"], "boolean")
+        self.assertEqual(model.call_args.kwargs["schema"]["required"], ["2"])
+        self.assertTrue(any("phase=review reason=response_length " in message for message in logs.output))
+        self.assertTrue(any("reason=json_format fields=2" in message for message in logs.output))
 
     def test_unresolved_formal_speech_is_never_published(self):
         session = self.upload()
-        comparison = {
-            "common_explanation": "먼저 넣은 항목을 먼저 꺼내.",
-            "liar_explanation": "나중에 넣은 항목을 먼저 꺼내.",
-            "difference": "들어온 항목을 꺼내는 순서가 달라.",
-        }
-        draft = {"clues": ["나중에 들어온 값을 먼저 반환한다."] * 6, **comparison}
-        verdict = {"rejected": [], "comparison_ok": True}
-        with patch.object(service, "llm_json", side_effect=[draft, verdict, draft, verdict]) as model:
+        clues = dict.fromkeys(sample_clues(), "나중에 들어온 값을 먼저 반환한다.")
+        draft = clues | sample_comparison()
+        with (
+            patch.object(service, "llm_json", side_effect=[
+                draft, dict.fromkeys(draft, True), clues, dict.fromkeys(clues, True), clues, dict.fromkeys(clues, True),
+            ]) as model,
+            self.assertLogs("uvicorn.error", level="INFO"),
+        ):
             response = self.client.post("/api/start", json={
                 "session_id": session, "first_concept": "Stack", "second_concept": "Queue",
             })
         self.assertEqual(response.status_code, 502, response.text)
-        self.assertEqual(model.call_count, 4)
+        self.assertEqual(model.call_count, 6)
         self.assertIsNone(service.SESSIONS[session].game)
         self.assertFalse(service.SESSIONS[session].preparing)
+
+    def test_prefers_a_wrapped_definition_to_boilerplate_and_unrelated_mentions(self):
+        pages = [
+            "제시어 후보: 큐 / 스택\n너비 우선 탐색에서는 큐(Queue)를 사용한다.",
+            "큐\n큐는 먼저 입력한 항목을 가장 먼저 꺼내는 자료구조다. 입력과 출력 위치를\n"
+            "구분하는 것이 일반적이다.\n핵심 차이 비교\n스택은 나중에 들어온 값을 먼저 꺼낸다.",
+        ]
+        evidence = service.evidence_for(pages, "큐", "스택")
+        self.assertEqual(evidence, [
+            (2, "큐는 먼저 입력한 항목을 가장 먼저 꺼내는 자료구조다. 입력과 출력 위치를 구분하는 것이 일반적이다.")
+        ])
+        proof = service.pdf_reference_text(pages, "큐", "스택", evidence)
+        self.assertNotIn("제시어 후보", proof)
+        self.assertNotIn("너비 우선 탐색", proof)
+
+    def test_model_parser_separates_truncation_from_invalid_json(self):
+        for content, finish, expected in (
+            ('{"1":"valid"}', "length", "response_length"),
+            ('{"1":', "stop", "json_format"),
+            ('["value"]', "stop", "json_format"),
+            (None, "stop", "json_format"),
+        ):
+            with self.subTest(content=content, finish=finish):
+                with self.assertRaises(service.ModelResponseError) as error:
+                    service.parse_model_response({"choices": [{"finish_reason": finish, "message": {"content": content}}]})
+                self.assertEqual(error.exception.reason, expected)
+        valid = {"choices": [{"finish_reason": "stop", "message": {"content": '{"1":true}'}}]}
+        self.assertEqual(service.parse_model_response(valid), {"1": True})
+
 
     def test_parallel_start_is_rejected_during_generation(self):
         token = self.upload()

@@ -30,6 +30,12 @@ PR #84의 MafiaSession 프리팹에서 LiarGameBackend의 Base Url은 API 접두
 - 이전 round_id, 턴 건너뛰기, 대화 종료 전 투표에는 409가 반환됩니다. 같은 선택의 투표를 재시도하면 같은 결과를 반환합니다. Qwen 연결 설정이 없거나 대사·해설 검증에 실패하면 라운드를 생성하지 않습니다.
 - 세션과 라운드는 한 서버 프로세스의 메모리에 저장합니다. 서버 재시작 후에는 PDF를 다시 업로드해야 합니다. 다중 워커나 공용 서버 배포에 필요한 세션 공유 및 접근 정책은 별도 적용 대상입니다.
 
+## 발언 생성 진단
+
+- 게임 시작 시 PDF 정의와 설명을 근거로 대사와 해설을 생성합니다. 모델 서버의 OpenAI 호환 채팅 경로는 JSON Schema 응답 제한을 지원해야 합니다. 대사는 반말 종결을 지정하고, 사실·말투 검증을 통과한 항목은 보존합니다.
+- 서버 로그에서 같은 dialogue 식별자의 phase, reason, fields를 확인합니다. 숫자 키는 NPC 발언, 이름이 있는 키는 개념 해설 항목입니다.
+- reason 값은 accuracy(사실), tone(말투), term_leak(제시어 또는 역할 노출), json_format(응답 형식), comparison_validation(해설의 사실), response_length(모델 응답 잘림), field_length(개별 항목 길이)로 구분합니다. PDF 본문과 발언 원문은 진단 로그에 남기지 않습니다.
+
 ## 계약 검사
 
     python -m pip install -r backend/liar_game/requirements-test.txt
