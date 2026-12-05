@@ -1,0 +1,24 @@
+{
+  "id": "cc-83",
+  "title": "Unity 라이어 게임을 기존 마피아 룸에 통합",
+  "owner": "Yeni-sjs",
+  "branch": "codex/liar-game-unity-integration",
+  "issue": "https://github.com/ghwls9896/CampusCommons/issues/83",
+  "scope": [
+    "Assets/LiarGame/",
+    "Assets/LiarGame.meta",
+    "Assets/TextMesh Pro/",
+    "Assets/TextMesh Pro.meta"
+  ],
+  "shared_files": [
+    "Assets/LiarGame/Resources/LiarGame/MafiaSession.prefab"
+  ],
+  "depends_on": [
+    "https://github.com/ghwls9896/CampusCommons/pull/63"
+  ],
+  "validation": [
+    "Unity 6000.4.5f1 컴파일 및 마피아 룸 착석",
+    "두 제시어 PDF 라운드와 투표 후 시네마틱 검증",
+    "PR #63 웹 API와 Unity API 호환 검사"
+  ]
+}
