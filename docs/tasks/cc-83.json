@@ -14,11 +14,11 @@
     "Assets/LiarGame/Resources/LiarGame/MafiaSession.prefab"
   ],
   "depends_on": [
-    "https://github.com/ghwls9896/CampusCommons/pull/63"
+    "https://github.com/ghwls9896/CampusCommons/pull/86"
   ],
   "validation": [
     "Unity 6000.4.5f1 컴파일 및 마피아 룸 착석",
     "두 제시어 PDF 라운드와 투표 후 시네마틱 검증",
-    "PR #63 웹 API와 Unity API 호환 검사"
+    "정식 Unity 서버에서 기존 /api 요청·응답과 호환 확인"
   ]
 }
